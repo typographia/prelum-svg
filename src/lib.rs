@@ -137,6 +137,10 @@ enum Mode<'a> {
 
 /// Write a scene as text: one `<text>` element per run, and no font.
 ///
+/// Without the programs this mode reads characters as ASCII, so a ligature,
+/// which has no ASCII reading, is an error; [`write_embedded`] has the fonts
+/// and writes one as its Unicode character.
+///
 /// # Errors
 ///
 /// Fails when the scene is unterminated, when a glyph has no character in the
@@ -221,6 +225,56 @@ fn plan(scene: &Scene, fonts: &Library, embed: &dyn Embeddable) -> (Vec<FontId>,
     (embedded, warnings)
 }
 
+/// The characters a font is set in on this page, in order.
+///
+/// A character comes from the font's own glyph name, so a ligature is U+FB01
+/// and a `quotedblright` is a right quote, not a straight one.  A code with no
+/// name the table knows falls back to the ASCII reading, which is what a font
+/// without a program leaves.
+fn characters(
+    ops: &[Op],
+    id: FontId,
+    font: &Font,
+    fonts: &Library,
+) -> Result<Vec<prelum_woff2::Char>, Error> {
+    let mut chars = Vec::new();
+    for op in ops {
+        let Op::Text {
+            font: set_in,
+            glyphs,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        if *set_in != id {
+            continue;
+        }
+        for glyph in glyphs {
+            let ch =
+                char_for_font(Some(fonts), Some(font), glyph.code).ok_or(Error::NoUnicode {
+                    font: id,
+                    code: glyph.code,
+                })?;
+            chars.push(prelum_woff2::Char {
+                code: glyph.code,
+                unicode: u32::from(ch),
+            });
+        }
+    }
+    Ok(chars)
+}
+
+/// The character a code stands for: the font's name for it, or ASCII.
+fn char_for_font(fonts: Option<&Library>, font: Option<&Font>, code: u32) -> Option<char> {
+    if let (Some(library), Some(font)) = (fonts, font) {
+        if let Some(ch) = library.unicode(&font.name, code) {
+            return Some(ch);
+        }
+    }
+    char_for(code)
+}
+
 /// The codes a font is set in, in order, each once.
 fn codes(ops: &[Op], id: FontId) -> Vec<u32> {
     let mut codes = Vec::new();
@@ -275,13 +329,13 @@ fn write_page(
     }
     for op in ops {
         match mode {
-            Mode::Text => write_text_op(scene, op, out)?,
+            Mode::Text => write_text_op(scene, op, None, out)?,
             Mode::Outlines { glyphs } => write_outline_op(scene, op, *glyphs, out)?,
             Mode::Embedded { fonts, embedded } => match op {
                 Op::Text { font, .. } if !embedded.contains(font) => {
                     write_outline_op(scene, op, *fonts, out)?;
                 }
-                _ => write_text_op(scene, op, out)?,
+                _ => write_text_op(scene, op, Some(*fonts), out)?,
             },
         }
     }
@@ -301,11 +355,11 @@ fn write_face(
     let Some(program) = fonts.get(&font.name) else {
         return Ok(());
     };
-    let codes = codes(ops, id);
-    if codes.is_empty() {
+    let chars = characters(ops, id, font, fonts)?;
+    if chars.is_empty() {
         return Ok(());
     }
-    let subset = prelum_woff2::subset(program, &font.name, &codes).map_err(Error::Embed)?;
+    let subset = prelum_woff2::subset(program, &font.name, &chars).map_err(Error::Embed)?;
     let family = escape(&String::from_utf8_lossy(&font.name));
     let line = format!(
         "    <style type=\"text/css\"><![CDATA[@font-face{{font-family:\"{family}\";src:url(data:font/woff2;base64,{}) format(\"woff2\")}}]]></style>\n",
@@ -367,7 +421,12 @@ fn write_defs(
 }
 
 /// A `<rect>` for a rule; a `<text>` for a run.
-fn write_text_op(scene: &Scene, op: &Op, out: &mut dyn Write) -> Result<(), Error> {
+fn write_text_op(
+    scene: &Scene,
+    op: &Op,
+    fonts: Option<&Library>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
     match op {
         Op::Rect {
             x,
@@ -389,14 +448,14 @@ fn write_text_op(scene: &Scene, op: &Op, out: &mut dyn Write) -> Result<(), Erro
             x, y, font, glyphs, ..
         } => {
             let mut text = String::with_capacity(glyphs.len());
+            let known = scene.font(*font);
             for glyph in glyphs {
-                let ch = char_for(glyph.code).ok_or(Error::NoUnicode {
+                let ch = char_for_font(fonts, known, glyph.code).ok_or(Error::NoUnicode {
                     font: *font,
                     code: glyph.code,
                 })?;
                 push_escaped(&mut text, ch);
             }
-            let known = scene.font(*font);
             let name = known.map(|f| escape(&String::from_utf8_lossy(&f.name)));
             let size = known.map_or(0, |f| f.size);
             let line = format!(
@@ -452,7 +511,7 @@ fn write_outline_op(
             }
             Ok(())
         }
-        Op::Rect { .. } => write_text_op(scene, op, out),
+        Op::Rect { .. } => write_text_op(scene, op, None, out),
         Op::PageBreak { .. } => Ok(()),
     }
 }
@@ -494,12 +553,13 @@ fn glyph_id(font: FontId, code: u32) -> String {
     format!("g{}-{code}", font.0)
 }
 
-/// The character a font code stands for in the output encoding.
+/// The character a code stands for, read as ASCII.
 ///
-/// TeX's text encoding puts printable ASCII in 0x20..=0x7A; 0x7B..=0x7F are
-/// the dashes and quotes of OT1, and 0x0B..=0x0F are the ligatures, neither of
-/// which is ASCII.  A font with a different coding scheme needs a real table,
-/// which arrives with the font-loading slice.
+/// This is the answer without a font, and it is only a guess: TeX's text
+/// encoding puts printable ASCII in 0x20..=0x7A but is not ASCII, so 0x22 is
+/// a right double quote and 0x27 a right single one.  A caller with the font
+/// program should ask [`Library::unicode`], which reads the glyph's name and
+/// knows that code 12 is `fi`, a character of its own.
 #[must_use]
 pub fn char_for(code: u32) -> Option<char> {
     if (0x20..=0x7A).contains(&code) {

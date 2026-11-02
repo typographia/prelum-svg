@@ -132,6 +132,13 @@ fn a_ligature_needs_outlines() {
     write_outlines(&scene, &library, &mut svg).expect("the ligature draws");
     assert!(svg.contains(r##"<path id="g0-12""##), "{svg}");
     assert!(svg.contains(r##"xlink:href="#g0-12""##), "{svg}");
+
+    // With the program, the ligature is a character of its own: `fi` is U+FB01,
+    // so text mode writes it and the subset maps it back to the glyph.
+    let mut embedded = String::new();
+    write_embedded(&scene, &library, &mut embedded).expect("the ligature is a character");
+    assert!(embedded.contains("\u{FB01}"), "{embedded}");
+    assert!(!embedded.contains("<use "), "the run is text, not outlines");
 }
 
 /// The scene of a run document: one page, one font.
