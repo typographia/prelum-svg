@@ -1,0 +1,19 @@
+[package]
+name = "prelum-svg"
+description = "L3: the SVG writer. A scene in, SVG bytes out."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prelum-box = { path = "../prelum-box" }
+prelum-scene = { path = "../prelum-scene" }
+
+[dev-dependencies]
+prelum-expand = { path = "../prelum-expand" }
+prelum-input = { path = "../prelum-input" }
+
+[lints]
+workspace = true
