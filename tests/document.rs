@@ -7,8 +7,9 @@
 use prelum_box::Node;
 use prelum_expand::{FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
-use prelum_scene::{Font, Op, Scene};
-use prelum_svg::write;
+use prelum_scene::{Font, FontId, Op, Scene};
+use prelum_svg::{write, write_outlines};
+use prelum_type1::Library;
 
 /// cmr10, read from the reference tree.
 struct Cmr10;
@@ -90,4 +91,52 @@ fn a_plain_tex_document_renders() {
     assert!(svg.contains(">Hello</text>"), "{svg}");
     assert!(svg.contains(r#"font-family="cmr10""#), "{svg}");
     assert!(svg.contains(r#"font-size="10.0""#), "{svg}");
+}
+
+#[test]
+fn a_ligature_needs_outlines() {
+    // "fi" is one glyph of code 12, and code 12 has no character, so text mode
+    // refuses it.  The shape is in the font program, so outlines mode draws it.
+    let Some(it) = run(concat!(
+        r"\hsize=100pt \parindent=0pt \vsize=200pt \topskip=10pt \maxdepth=5pt ",
+        r"\baselineskip=0pt \lineskip=0pt \lineskiplimit=0pt ",
+        r"\font\a=cmr10 \a fi\par\penalty-10000",
+    )) else {
+        return;
+    };
+    let fonts = fonts(&it);
+    let mut scene = Scene::default();
+    for page in it.pages() {
+        if let Node::VList(v) = page {
+            scene.push_page(v, &fonts);
+        }
+    }
+
+    let mut text = String::new();
+    assert_eq!(
+        write(&scene, &mut text),
+        Err(prelum_svg::Error::NoUnicode {
+            font: FontId(0),
+            code: 12,
+        })
+    );
+
+    let Some(program) = read("cmr10.pfb") else {
+        return;
+    };
+    let mut library = Library::new();
+    library
+        .insert(b"cmr10", &program)
+        .expect("cmr10.pfb parses");
+    let mut svg = String::new();
+    write_outlines(&scene, &library, &mut svg).expect("the ligature draws");
+    assert!(svg.contains(r##"<path id="g0-12""##), "{svg}");
+    assert!(svg.contains(r##"xlink:href="#g0-12""##), "{svg}");
+}
+
+fn read(name: &str) -> Option<Vec<u8>> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests")
+        .join(name);
+    std::fs::read(path).ok()
 }

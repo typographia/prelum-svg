@@ -2,7 +2,8 @@
 
 use prelum_box::print_scaled;
 use prelum_scene::{Font, FontId, Op, PlacedGlyph, Scene, SourceSpan};
-use prelum_svg::{char_for, write, Error};
+use prelum_svg::{char_for, write, write_outlines, Error, Glyphs};
+use prelum_type1::{Path, Segment};
 
 /// One point, in scaled points.
 const PT: i32 = 65_536;
@@ -153,6 +154,96 @@ fn rule_success_a_glyph_needs_a_character() {
         Err(Error::NoUnicode {
             font: FontId(0),
             code: 0x0C,
+        })
+    );
+}
+
+// ----------------------------------------------------------------
+// Outlines
+// ----------------------------------------------------------------
+
+/// A stand-in font: every glyph is a right triangle one point wide.
+struct Triangle;
+
+impl Glyphs for Triangle {
+    fn outline(&self, _font: &Font, _code: u32) -> Option<Path> {
+        Some(Path {
+            segments: vec![
+                Segment::MoveTo(0, 0),
+                Segment::LineTo(PT, PT),
+                Segment::Close,
+            ],
+            width: PT,
+        })
+    }
+}
+
+/// A font that has no outlines at all.
+struct Blank;
+
+impl Glyphs for Blank {
+    fn outline(&self, _font: &Font, _code: u32) -> Option<Path> {
+        None
+    }
+}
+
+fn render_outlines(scene: &Scene, glyphs: &dyn Glyphs) -> String {
+    let mut out = String::new();
+    write_outlines(scene, glyphs, &mut out).expect("the scene writes");
+    out
+}
+
+#[test]
+fn rule_success_an_outline_is_a_path_in_defs() {
+    let s = scene(
+        vec![font(b"cmr10", 10 * PT)],
+        vec![text(2 * PT, 3 * PT, &[u32::from(b'A')], PT)],
+        PT,
+        4 * PT,
+    );
+    let svg = render_outlines(&s, &Triangle);
+    // The glyph is a path in defs, and the page places it with use.
+    assert!(
+        svg.contains(r##"<path id="g0-65" d="M0.0 0.0L1.0 -1.0Z"/>"##),
+        "{svg}"
+    );
+    assert!(
+        svg.contains(r##"<use x="2.0" y="3.0" xlink:href="#g0-65"/>"##),
+        "{svg}"
+    );
+    assert!(svg.contains(r#"xmlns:xlink="http://www.w3.org/1999/xlink""#));
+}
+
+#[test]
+fn rule_success_a_glyph_is_defined_once() {
+    // The same code twice in one run: one path, two uses.
+    let s = scene(
+        vec![font(b"cmr10", 10 * PT)],
+        vec![text(0, PT, &[u32::from(b'A'), u32::from(b'A')], PT)],
+        PT,
+        2 * PT,
+    );
+    let svg = render_outlines(&s, &Triangle);
+    assert_eq!(svg.matches("<path ").count(), 1, "{svg}");
+    assert_eq!(svg.matches("<use ").count(), 2, "{svg}");
+    // The second use is one advance further along.
+    assert!(svg.contains(r#"<use x="1.0" y="1.0""#), "{svg}");
+}
+
+#[test]
+fn rule_success_a_glyph_needs_an_outline() {
+    let s = scene(
+        vec![font(b"cmr10", 10 * PT)],
+        vec![text(0, 0, &[u32::from(b'A')], PT)],
+        PT,
+        PT,
+    );
+    let mut out = String::new();
+    assert_eq!(
+        write_outlines(&s, &Blank, &mut out),
+        Err(Error::NoOutline {
+            font: FontId(0),
+            code: u32::from(b'A'),
         })
     );
 }
