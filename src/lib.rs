@@ -1,16 +1,21 @@
 //! Scene to SVG.
 //!
-//! The writer is a dumb serialiser: no layout, no measurement, no font access
+//! The writer is a dumb serialiser: no layout and no measurement
 //! (`docs/07-spec.md` 8.2).  Every coordinate it prints was resolved by the
 //! layout, and every number is the one `print_scaled` gives, so the SVG agrees
-//! with the transcript digit for digit.
+//! with the transcript digit for digit.  It opens a font for a shape and for
+//! the program it embeds, never for a metric.
 //!
-//! Two text modes, both over the same scene.  [`write`] is the default: a run
-//! becomes one `<text>` element carrying the string, the baseline and the font,
-//! which is selectable and accessible.  [`write_outlines`] turns each glyph into
-//! a path in `<defs>` and places it with `<use>`, which needs no font on the
-//! viewer's machine; it is what a print workflow wants and what a font without
-//! a character for a code requires.
+//! Three modes, over the same scene:
+//!
+//! * [`write`] writes `<text>` elements and nothing else.  The page is
+//!   selectable and accessible, and renders in whatever the viewer has.
+//! * [`write_embedded`] writes the same text and adds a WOFF2 subset of each
+//!   font in a data URI, so the page renders in the font it was set in
+//!   wherever it is opened.
+//! * [`write_outlines`] turns each glyph into a path in `<defs>` and places it
+//!   with `<use>`: no font at all, which is what a print workflow wants, and
+//!   what a font that may not be embedded falls back to.
 
 use core::fmt::{self, Write};
 
@@ -36,8 +41,37 @@ impl Glyphs for Library {
     }
 }
 
+/// Which fonts may be embedded in the output.
+///
+/// The answer is the font program's `OS/2.fsType`, and it lives behind this
+/// trait so that the caller can answer for a font the library does not have,
+/// and so that a test can answer for a font that is not allowed.
+pub trait Embeddable {
+    /// Whether the font's program may be embedded.
+    fn allows(&self, font: &Font) -> bool;
+}
+
+impl Embeddable for Library {
+    fn allows(&self, font: &Font) -> bool {
+        match self.program(&font.name) {
+            Some(program) => prelum_woff2::allows(program),
+            None => false,
+        }
+    }
+}
+
+/// Something the writer did that the caller may want to report.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Warning {
+    /// A font is marked restricted, so its runs were drawn as outlines.
+    RestrictedFont {
+        /// The font that was not embedded.
+        font: Vec<u8>,
+    },
+}
+
 /// Why a scene could not be written.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
     /// The scene has ops after its last page break, so the last page has no
     /// size.  A scene built by `Scene::push_page` never does this.
@@ -58,6 +92,8 @@ pub enum Error {
         /// The code that has no outline.
         code: u32,
     },
+    /// The font program could not be embedded.
+    Embed(prelum_woff2::Error),
     /// The output sink failed.
     Format,
 }
@@ -72,6 +108,7 @@ impl fmt::Display for Error {
             Error::NoOutline { font, code } => {
                 write!(f, "glyph {code} of font {} has no outline", font.0)
             }
+            Error::Embed(error) => write!(f, "the font could not be embedded: {error}"),
             Error::Format => f.write_str("the output sink failed"),
         }
     }
@@ -79,14 +116,33 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Write a scene as text: one `<text>` element per run.
+/// How a page is written: characters, characters with an embedded font, or
+/// shapes.
+enum Mode<'a> {
+    /// `<text>` and no font.
+    Text,
+    /// `<path>` and `<use>`.
+    Outlines {
+        /// Where the shapes come from.
+        glyphs: &'a dyn Glyphs,
+    },
+    /// `<text>` for the fonts that may be embedded, outlines for the rest.
+    Embedded {
+        /// The programs to embed.
+        fonts: &'a Library,
+        /// The fonts written as text; the others are drawn.
+        embedded: &'a [FontId],
+    },
+}
+
+/// Write a scene as text: one `<text>` element per run, and no font.
 ///
 /// # Errors
 ///
 /// Fails when the scene is unterminated, when a glyph has no character in the
 /// output encoding, or when the sink fails.
 pub fn write(scene: &Scene, out: &mut dyn Write) -> Result<(), Error> {
-    write_document(scene, None, out)
+    write_document(scene, &Mode::Text, out)
 }
 
 /// Write a scene as outlines: one `<path>` per glyph in `<defs>`, placed by
@@ -101,36 +157,108 @@ pub fn write_outlines(
     glyphs: &dyn Glyphs,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    write_document(scene, Some(glyphs), out)
+    write_document(scene, &Mode::Outlines { glyphs }, out)
 }
 
-fn write_document(
+/// Write a scene as text, with each font embedded as a WOFF2 subset.
+///
+/// A font whose program is marked restricted is not embedded: its runs are
+/// drawn as outlines instead, and the caller is told once.
+///
+/// # Errors
+///
+/// Fails when the scene is unterminated, when a glyph has no character, when a
+/// font cannot be subset, or when the sink fails.
+pub fn write_embedded(
     scene: &Scene,
-    glyphs: Option<&dyn Glyphs>,
+    fonts: &Library,
     out: &mut dyn Write,
-) -> Result<(), Error> {
+) -> Result<Vec<Warning>, Error> {
+    write_embedded_with(scene, fonts, fonts, out)
+}
+
+/// The same, with the embedding rule asked of something other than the
+/// library.
+///
+/// # Errors
+///
+/// As [`write_embedded`].
+pub fn write_embedded_with(
+    scene: &Scene,
+    fonts: &Library,
+    embed: &dyn Embeddable,
+    out: &mut dyn Write,
+) -> Result<Vec<Warning>, Error> {
+    let (embedded, warnings) = plan(scene, fonts, embed);
+    let mode = Mode::Embedded {
+        fonts,
+        embedded: &embedded,
+    };
+    write_document(scene, &mode, out)?;
+    Ok(warnings)
+}
+
+/// The fonts written as text, and what to warn about.
+fn plan(scene: &Scene, fonts: &Library, embed: &dyn Embeddable) -> (Vec<FontId>, Vec<Warning>) {
+    let mut embedded = Vec::new();
+    let mut warnings = Vec::new();
+    for (index, font) in scene.fonts().iter().enumerate() {
+        let id = FontId(index as u16);
+        if codes(scene.ops(), id).is_empty() {
+            continue;
+        }
+        if fonts.get(&font.name).is_none() {
+            continue;
+        }
+        if embed.allows(font) {
+            embedded.push(id);
+        } else {
+            warnings.push(Warning::RestrictedFont {
+                font: font.name.to_vec(),
+            });
+        }
+    }
+    (embedded, warnings)
+}
+
+/// The codes a font is set in, in order, each once.
+fn codes(ops: &[Op], id: FontId) -> Vec<u32> {
+    let mut codes = Vec::new();
+    for op in ops {
+        if let Op::Text { font, glyphs, .. } = op {
+            if *font == id {
+                codes.extend(glyphs.iter().map(|glyph| glyph.code));
+            }
+        }
+    }
+    codes.sort_unstable();
+    codes.dedup();
+    codes
+}
+
+fn write_document(scene: &Scene, mode: &Mode<'_>, out: &mut dyn Write) -> Result<(), Error> {
     put(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
     for page in scene.pages() {
         let size = page.size.ok_or(Error::UnterminatedPage)?;
-        write_page(scene, size, page.ops, glyphs, out)?;
+        write_page(scene, size, page.ops, mode, out)?;
     }
     Ok(())
 }
 
-/// One page: the header, the ops, and the closing tag.
+/// One page: the header, the definitions, the ops, and the closing tag.
 fn write_page(
     scene: &Scene,
     size: PageSize,
     ops: &[Op],
-    glyphs: Option<&dyn Glyphs>,
+    mode: &Mode<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     let width = print_scaled(size.width);
     let height = print_scaled(size.height);
-    let xlink = if glyphs.is_some() {
-        " xmlns:xlink=\"http://www.w3.org/1999/xlink\""
-    } else {
+    let xlink = if matches!(mode, Mode::Text) {
         ""
+    } else {
+        " xmlns:xlink=\"http://www.w3.org/1999/xlink\""
     };
     put(
         out,
@@ -138,16 +266,104 @@ fn write_page(
             "<svg xmlns=\"http://www.w3.org/2000/svg\"{xlink} version=\"1.1\" width=\"{width}pt\" height=\"{height}pt\" viewBox=\"0 0 {width} {height}\">\n"
         ),
     )?;
-    if let Some(glyphs) = glyphs {
-        write_defs(scene, ops, glyphs, out)?;
+    match mode {
+        Mode::Text => {}
+        Mode::Outlines { glyphs } => write_defs(scene, ops, *glyphs, &[], None, out)?,
+        Mode::Embedded { fonts, embedded } => {
+            write_defs(scene, ops, *fonts, embedded, Some(*fonts), out)?;
+        }
     }
     for op in ops {
-        match glyphs {
-            Some(glyphs) => write_outline_op(scene, op, glyphs, out)?,
-            None => write_text_op(scene, op, out)?,
+        match mode {
+            Mode::Text => write_text_op(scene, op, out)?,
+            Mode::Outlines { glyphs } => write_outline_op(scene, op, *glyphs, out)?,
+            Mode::Embedded { fonts, embedded } => match op {
+                Op::Text { font, .. } if !embedded.contains(font) => {
+                    write_outline_op(scene, op, *fonts, out)?;
+                }
+                _ => write_text_op(scene, op, out)?,
+            },
         }
     }
     put(out, "</svg>\n")
+}
+/// The `@font-face` rule for one font: the subset, as a data URI.
+fn write_face(
+    scene: &Scene,
+    ops: &[Op],
+    id: FontId,
+    fonts: &Library,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let Some(font) = scene.font(id) else {
+        return Ok(());
+    };
+    let Some(program) = fonts.get(&font.name) else {
+        return Ok(());
+    };
+    let codes = codes(ops, id);
+    if codes.is_empty() {
+        return Ok(());
+    }
+    let subset = prelum_woff2::subset(program, &font.name, &codes).map_err(Error::Embed)?;
+    let family = escape(&String::from_utf8_lossy(&font.name));
+    let line = format!(
+        "    <style type=\"text/css\"><![CDATA[@font-face{{font-family:\"{family}\";src:url(data:font/woff2;base64,{}) format(\"woff2\")}}]]></style>\n",
+        base64(&subset)
+    );
+    put(out, &line)
+}
+
+/// The glyphs this page draws, each defined once.
+///
+/// `text` names the fonts written as characters: their glyphs are not defined,
+/// because the browser draws them from the font that `embed` carries.
+fn write_defs(
+    scene: &Scene,
+    ops: &[Op],
+    glyphs: &dyn Glyphs,
+    text: &[FontId],
+    embed: Option<&Library>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    put(out, "  <defs>\n")?;
+    if let Some(fonts) = embed {
+        for id in text {
+            write_face(scene, ops, *id, fonts, out)?;
+        }
+    }
+    let mut defined: Vec<(FontId, u32)> = Vec::new();
+    for op in ops {
+        let Op::Text {
+            font, glyphs: run, ..
+        } = op
+        else {
+            continue;
+        };
+        if text.contains(font) {
+            continue;
+        }
+        let Some(known) = scene.font(*font) else {
+            continue;
+        };
+        for glyph in run {
+            if defined.contains(&(*font, glyph.code)) {
+                continue;
+            }
+            defined.push((*font, glyph.code));
+            let path = glyphs.outline(known, glyph.code).ok_or(Error::NoOutline {
+                font: *font,
+                code: glyph.code,
+            })?;
+            let line = format!(
+                "    <path id=\"{}\" d=\"{}\"/>\n",
+                glyph_id(*font, glyph.code),
+                path_data(&path),
+            );
+            put(out, &line)?;
+        }
+    }
+    put(out, "  </defs>\n")
 }
 
 /// A `<rect>` for a rule; a `<text>` for a run.
@@ -241,45 +457,6 @@ fn write_outline_op(
     }
 }
 
-/// The glyphs this page uses, each defined once.
-fn write_defs(
-    scene: &Scene,
-    ops: &[Op],
-    glyphs: &dyn Glyphs,
-    out: &mut dyn Write,
-) -> Result<(), Error> {
-    let mut defined: Vec<(FontId, u32)> = Vec::new();
-    put(out, "  <defs>\n")?;
-    for op in ops {
-        let Op::Text {
-            font, glyphs: run, ..
-        } = op
-        else {
-            continue;
-        };
-        let Some(known) = scene.font(*font) else {
-            continue;
-        };
-        for glyph in run {
-            if defined.contains(&(*font, glyph.code)) {
-                continue;
-            }
-            defined.push((*font, glyph.code));
-            let path = glyphs.outline(known, glyph.code).ok_or(Error::NoOutline {
-                font: *font,
-                code: glyph.code,
-            })?;
-            let line = format!(
-                "    <path id=\"{}\" d=\"{}\"/>\n",
-                glyph_id(*font, glyph.code),
-                path_data(&path),
-            );
-            put(out, &line)?;
-        }
-    }
-    put(out, "  </defs>\n")
-}
-
 /// A path as SVG data, with y negated: font units grow up, SVG grows down.
 fn path_data(path: &Path) -> String {
     let mut data = String::new();
@@ -330,6 +507,30 @@ pub fn char_for(code: u32) -> Option<char> {
     } else {
         None
     }
+}
+
+/// Base 64, for a data URI.
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        let word = (u32::from(chunk[0]) << 16) | (u32::from(second) << 8) | u32::from(third);
+        out.push(char::from(ALPHABET[(word >> 18) as usize & 63]));
+        out.push(char::from(ALPHABET[(word >> 12) as usize & 63]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[(word >> 6) as usize & 63])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[word as usize & 63])
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Write a string, mapping a sink failure.

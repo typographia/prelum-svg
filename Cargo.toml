@@ -11,6 +11,7 @@ rust-version.workspace = true
 prelum-box = { path = "../prelum-box" }
 prelum-scene = { path = "../prelum-scene" }
 prelum-type1 = { path = "../prelum-type1" }
+prelum-woff2 = { path = "../prelum-woff2" }
 
 [dev-dependencies]
 prelum-expand = { path = "../prelum-expand" }

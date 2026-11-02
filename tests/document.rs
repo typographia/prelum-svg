@@ -8,7 +8,7 @@ use prelum_box::Node;
 use prelum_expand::{FontSource, Interpreter};
 use prelum_input::{BytesSource, CatcodeTable};
 use prelum_scene::{Font, FontId, Op, Scene};
-use prelum_svg::{write, write_outlines};
+use prelum_svg::{write, write_embedded, write_embedded_with, write_outlines, Embeddable, Warning};
 use prelum_type1::Library;
 
 /// cmr10, read from the reference tree.
@@ -132,6 +132,102 @@ fn a_ligature_needs_outlines() {
     write_outlines(&scene, &library, &mut svg).expect("the ligature draws");
     assert!(svg.contains(r##"<path id="g0-12""##), "{svg}");
     assert!(svg.contains(r##"xlink:href="#g0-12""##), "{svg}");
+}
+
+/// The scene of a run document: one page, one font.
+fn build(it: &Interpreter) -> Scene {
+    let fonts = fonts(it);
+    let mut scene = Scene::default();
+    for page in it.pages() {
+        if let Node::VList(v) = page {
+            scene.push_page(v, &fonts);
+        }
+    }
+    scene
+}
+
+fn library() -> Option<Library> {
+    let program = read("cmr10.pfb")?;
+    let mut library = Library::new();
+    library
+        .insert(b"cmr10", &program)
+        .expect("cmr10.pfb parses");
+    Some(library)
+}
+
+#[test]
+fn rule_success_a_text_page_embeds_its_font() {
+    // Text mode with the font program is the product target: the page carries
+    // the characters and the subset, so it renders in cmr10 anywhere.
+    let Some(it) = run(concat!(
+        r"\hsize=100pt \parindent=0pt \vsize=200pt \topskip=10pt \maxdepth=5pt ",
+        r"\baselineskip=0pt \lineskip=0pt \lineskiplimit=0pt ",
+        r"\font\a=cmr10 \a Hello\par\penalty-10000",
+    )) else {
+        return;
+    };
+    let scene = build(&it);
+    let Some(library) = library() else {
+        return;
+    };
+
+    let mut svg = String::new();
+    let warnings = write_embedded(&scene, &library, &mut svg).expect("the document writes");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(svg.contains(">Hello</text>"), "{svg}");
+    assert!(
+        svg.contains(r#"@font-face{font-family:"cmr10";src:url(data:font/woff2;base64,"#),
+        "{svg}"
+    );
+    assert!(svg.contains(r#"format("woff2")"#), "{svg}");
+    assert!(!svg.contains("<use "), "the run is text, not outlines");
+    assert!(
+        !svg.contains("<path "),
+        "the glyphs are not defined as paths"
+    );
+}
+
+/// A policy that forbids every font.
+struct Restricted;
+
+impl Embeddable for Restricted {
+    fn allows(&self, _font: &Font) -> bool {
+        false
+    }
+}
+
+#[test]
+fn rule_success_a_restricted_font_is_drawn() {
+    // A font marked restricted is never embedded: the run is drawn instead,
+    // and the caller is told which font it was.
+    let Some(it) = run(concat!(
+        r"\hsize=100pt \parindent=0pt \vsize=200pt \topskip=10pt \maxdepth=5pt ",
+        r"\baselineskip=0pt \lineskip=0pt \lineskiplimit=0pt ",
+        r"\font\a=cmr10 \a Hi\par\penalty-10000",
+    )) else {
+        return;
+    };
+    let scene = build(&it);
+    let Some(library) = library() else {
+        return;
+    };
+
+    let mut svg = String::new();
+    let warnings =
+        write_embedded_with(&scene, &library, &Restricted, &mut svg).expect("the document writes");
+    assert_eq!(
+        warnings,
+        vec![Warning::RestrictedFont {
+            font: b"cmr10".to_vec(),
+        }]
+    );
+    assert!(
+        !svg.contains("@font-face"),
+        "a restricted font is not embedded"
+    );
+    assert!(!svg.contains("<text "), "the run is drawn, not set");
+    assert!(svg.contains(r##"<path id="g0-72""##), "{svg}");
+    assert!(svg.contains(r##"xlink:href="#g0-72""##), "{svg}");
 }
 
 fn read(name: &str) -> Option<Vec<u8>> {
