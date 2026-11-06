@@ -14,8 +14,8 @@ prelum-type1 = { path = "../prelum-type1" }
 prelum-woff2 = { path = "../prelum-woff2" }
 
 [dev-dependencies]
-prelum-expand = { path = "../prelum-expand" }
 prelum-input = { path = "../prelum-input" }
+prelum-expand = { path = "../prelum-expand" }
 
 [lints]
 workspace = true
