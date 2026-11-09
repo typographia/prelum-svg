@@ -534,6 +534,9 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
     let mut data = format!("M{} {}", print_scaled(start.x), print_scaled(start.y));
     for segment in segments {
         match segment {
+            PathSegment::Move(to) => {
+                data.push_str(&format!("M{} {}", print_scaled(to.x), print_scaled(to.y)));
+            }
             PathSegment::Line(to) => {
                 data.push_str(&format!("L{} {}", print_scaled(to.x), print_scaled(to.y)));
             }
