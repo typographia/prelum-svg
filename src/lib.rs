@@ -2,9 +2,9 @@
 //!
 //! The writer is a dumb serialiser: no layout and no measurement
 //! (`docs/07-spec.md` 8.2).  Every coordinate it prints was resolved by the
-//! layout, and every number is the one `print_scaled` gives, so the SVG agrees
-//! with the transcript digit for digit.  It opens a font for a shape and for
-//! the program it embeds, never for a metric.
+//! layout, and every number is a whole number of scaled points turned into the
+//! unit SVG means by `pt`, so the SVG is the size the page really is.  It
+//! opens a font for a shape and for the program it embeds, never for a metric.
 //!
 //! Three modes, over the same scene:
 //!
@@ -307,8 +307,8 @@ fn write_page(
     mode: &Mode<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let width = print_scaled(size.width);
-    let height = print_scaled(size.height);
+    let width = bp(size.width);
+    let height = bp(size.height);
     let xlink = if matches!(mode, Mode::Text) {
         ""
     } else {
@@ -437,10 +437,10 @@ fn write_text_op(
         } => {
             let line = format!(
                 "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#000000\"/>\n",
-                print_scaled(*x),
-                print_scaled(*y),
-                print_scaled(*width),
-                print_scaled(*height),
+                bp(*x),
+                bp(*y),
+                bp(*width),
+                bp(*height),
             );
             put(out, &line)
         }
@@ -460,10 +460,10 @@ fn write_text_op(
             let size = known.map_or(0, |f| f.size);
             let line = format!(
                 "  <text x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\">{text}</text>\n",
-                print_scaled(*x),
-                print_scaled(*y),
+                bp(*x),
+                bp(*y),
                 name.unwrap_or_default(),
-                print_scaled(size),
+                bp(size),
             );
             put(out, &line)
         }
@@ -503,8 +503,8 @@ fn write_outline_op(
                 }
                 let line = format!(
                     "  <use x=\"{}\" y=\"{}\" xlink:href=\"#{}\"/>\n",
-                    print_scaled(at),
-                    print_scaled(*y),
+                    bp(at),
+                    bp(*y),
                     glyph_id(*font, glyph.code),
                 );
                 put(out, &line)?;
@@ -531,14 +531,14 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
     else {
         unreachable!("write_path is only called with a path");
     };
-    let mut data = format!("M{} {}", print_scaled(start.x), print_scaled(start.y));
+    let mut data = format!("M{} {}", bp(start.x), bp(start.y));
     for segment in segments {
         match segment {
             PathSegment::Move(to) => {
-                data.push_str(&format!("M{} {}", print_scaled(to.x), print_scaled(to.y)));
+                data.push_str(&format!("M{} {}", bp(to.x), bp(to.y)));
             }
             PathSegment::Line(to) => {
-                data.push_str(&format!("L{} {}", print_scaled(to.x), print_scaled(to.y)));
+                data.push_str(&format!("L{} {}", bp(to.x), bp(to.y)));
             }
             PathSegment::Cubic {
                 control1,
@@ -547,12 +547,12 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
             } => {
                 data.push_str(&format!(
                     "C{} {} {} {} {} {}",
-                    print_scaled(control1.x),
-                    print_scaled(control1.y),
-                    print_scaled(control2.x),
-                    print_scaled(control2.y),
-                    print_scaled(to.x),
-                    print_scaled(to.y),
+                    bp(control1.x),
+                    bp(control1.y),
+                    bp(control2.x),
+                    bp(control2.y),
+                    bp(to.x),
+                    bp(to.y),
                 ));
             }
             PathSegment::Close => data.push('Z'),
@@ -572,12 +572,12 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
             let dashes = if dash.is_empty() {
                 String::new()
             } else {
-                let list: Vec<String> = dash.iter().map(|d| print_scaled(*d)).collect();
+                let list: Vec<String> = dash.iter().map(|d| bp(*d)).collect();
                 format!(" stroke-dasharray=\"{}\"", list.join(" "))
             };
             format!(
                 "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\"{dashes}/>\n",
-                print_scaled(*width),
+                bp(*width),
             )
         }
     };
@@ -590,19 +590,19 @@ fn path_data(path: &Path) -> String {
     for segment in &path.segments {
         match segment {
             Segment::MoveTo(x, y) => {
-                data.push_str(&format!("M{} {}", print_scaled(*x), down(*y)));
+                data.push_str(&format!("M{} {}", bp(*x), down(*y)));
             }
             Segment::LineTo(x, y) => {
-                data.push_str(&format!("L{} {}", print_scaled(*x), down(*y)));
+                data.push_str(&format!("L{} {}", bp(*x), down(*y)));
             }
             Segment::CurveTo(a, b, c, d, e, f) => {
                 data.push_str(&format!(
                     "C{} {} {} {} {} {}",
-                    print_scaled(*a),
+                    bp(*a),
                     down(*b),
-                    print_scaled(*c),
+                    bp(*c),
                     down(*d),
-                    print_scaled(*e),
+                    bp(*e),
                     down(*f),
                 ));
             }
@@ -612,9 +612,24 @@ fn path_data(path: &Path) -> String {
     data
 }
 
+/// A scaled point count in the unit the SVG's `pt` stands for.
+///
+/// SVG's `pt` is 1/72 in, which is TeX's big point, not its point: 1 pt is
+/// 1.00375 bp, so writing TeX points as SVG points makes the page 0.375% too
+/// large -- 4.8 px at 150 dpi across a letter page.  `dvisvgm` writes its
+/// coordinates in big points for that reason, and a comparison against it
+/// needs the same unit.
+fn bp(s: i32) -> String {
+    // 1 bp = 65536 * 7227 / 7200 sp.
+    let magnitude = i64::from(s).abs();
+    let scaled = (magnitude * 7200 + 3613) / 7227;
+    let scaled = i32::try_from(scaled).unwrap_or(i32::MAX);
+    print_scaled(if s < 0 { -scaled } else { scaled })
+}
+
 /// A vertical coordinate in the SVG system.
 fn down(y: i32) -> String {
-    print_scaled(y.saturating_neg())
+    bp(y.saturating_neg())
 }
 
 fn glyph_id(font: FontId, code: u32) -> String {
