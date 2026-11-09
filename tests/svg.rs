@@ -247,3 +247,63 @@ fn rule_success_a_glyph_needs_an_outline() {
         })
     );
 }
+
+// ----------------------------------------------------------------
+// APathIsDrawnAsAPathElement
+// ----------------------------------------------------------------
+
+/// A path op with the given paint.
+fn path(paint: prelum_scene::Paint, colour: prelum_scene::Colour) -> Op {
+    use prelum_scene::{Point, Segment as S};
+    Op::Path {
+        start: Point { x: 0, y: 0 },
+        segments: vec![
+            S::Line(Point { x: 10 * PT, y: 0 }),
+            S::Line(Point { x: 10 * PT, y: 5 * PT }),
+            S::Cubic {
+                control1: Point { x: 8 * PT, y: 6 * PT },
+                control2: Point { x: 2 * PT, y: 6 * PT },
+                to: Point { x: 0, y: 5 * PT },
+            },
+            S::Close,
+        ],
+        paint,
+        colour,
+        width: PT / 8,
+        dash: Vec::new(),
+        span: SourceSpan::SYNTHETIC,
+    }
+}
+
+#[test]
+fn rule_success_a_path_is_drawn_as_a_path_element() {
+    // A stroke keeps its colour, its width and its dash pattern; a fill uses
+    // the fill attribute and no stroke at all.  The coordinates are the
+    // scene's own, with y already pointing down.
+    use prelum_scene::{Colour, Paint};
+    let s = scene(vec![], vec![path(Paint::Stroke, Colour::Rgb(255, 0, 0))], PT, PT);
+    let svg = render(&s);
+    assert!(
+        svg.contains(
+            r##"<path d="M0.0 0.0L10.0 0.0L10.0 5.0C8.0 6.0 2.0 6.0 0.0 5.0Z" fill="none" stroke="#ff0000" stroke-width="0.125"/>"##
+        ),
+        "{svg}"
+    );
+
+    let s = scene(vec![], vec![path(Paint::Fill, Colour::Gray(255))], PT, PT);
+    let svg = render(&s);
+    assert!(
+        svg.contains(r##"fill="#ffffff"/>"##),
+        "the fill has no stroke: {svg}"
+    );
+}
+
+#[test]
+fn rule_failure_a_path_is_drawn_as_a_path_element_1() {
+    // The even-odd rule is written only when the scene asks for it.
+    use prelum_scene::{Colour, Paint};
+    let s = scene(vec![], vec![path(Paint::Fill, Colour::Gray(0))], PT, PT);
+    assert!(!render(&s).contains("fill-rule"), "{s:?}");
+    let s = scene(vec![], vec![path(Paint::Eofill, Colour::Gray(0))], PT, PT);
+    assert!(render(&s).contains(r#"fill-rule="evenodd"/>"#), "{s:?}");
+}

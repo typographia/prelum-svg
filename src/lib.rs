@@ -20,7 +20,7 @@
 use core::fmt::{self, Write};
 
 use prelum_box::print_scaled;
-use prelum_scene::{Font, FontId, Op, PageSize, Scene};
+use prelum_scene::{Font, FontId, Op, PageSize, Paint, Scene, Segment as PathSegment};
 use prelum_type1::{Library, Path, Segment};
 
 /// The outlines a scene's glyphs need.
@@ -467,6 +467,7 @@ fn write_text_op(
             );
             put(out, &line)
         }
+        Op::Path { .. } => write_path(op, out),
         Op::PageBreak { .. } => Ok(()),
     }
 }
@@ -511,9 +512,73 @@ fn write_outline_op(
             }
             Ok(())
         }
-        Op::Rect { .. } => write_text_op(scene, op, None, out),
+        Op::Rect { .. } | Op::Path { .. } => write_text_op(scene, op, None, out),
         Op::PageBreak { .. } => Ok(()),
     }
+}
+
+/// A `<path>` for a figure's `\draw` or `\fill`.
+fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
+    let Op::Path {
+        start,
+        segments,
+        paint,
+        colour,
+        width,
+        dash,
+        ..
+    } = op
+    else {
+        unreachable!("write_path is only called with a path");
+    };
+    let mut data = format!("M{} {}", print_scaled(start.x), print_scaled(start.y));
+    for segment in segments {
+        match segment {
+            PathSegment::Line(to) => {
+                data.push_str(&format!("L{} {}", print_scaled(to.x), print_scaled(to.y)));
+            }
+            PathSegment::Cubic {
+                control1,
+                control2,
+                to,
+            } => {
+                data.push_str(&format!(
+                    "C{} {} {} {} {} {}",
+                    print_scaled(control1.x),
+                    print_scaled(control1.y),
+                    print_scaled(control2.x),
+                    print_scaled(control2.y),
+                    print_scaled(to.x),
+                    print_scaled(to.y),
+                ));
+            }
+            PathSegment::Close => data.push('Z'),
+        }
+    }
+    let hex = colour.hex();
+    let line = match paint {
+        Paint::Fill | Paint::Eofill => {
+            let rule = if *paint == Paint::Eofill {
+                " fill-rule=\"evenodd\""
+            } else {
+                ""
+            };
+            format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}/>\n")
+        }
+        Paint::Stroke => {
+            let dashes = if dash.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<String> = dash.iter().map(|d| print_scaled(*d)).collect();
+                format!(" stroke-dasharray=\"{}\"", list.join(" "))
+            };
+            format!(
+                "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\"{dashes}/>\n",
+                print_scaled(*width),
+            )
+        }
+    };
+    put(out, &line)
 }
 
 /// A path as SVG data, with y negated: font units grow up, SVG grows down.
