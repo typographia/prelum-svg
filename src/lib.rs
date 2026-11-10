@@ -567,33 +567,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
     else {
         unreachable!("write_path is only called with a path");
     };
-    let mut data = format!("M{} {}", bp(start.x), bp(start.y));
-    for segment in segments {
-        match segment {
-            PathSegment::Move(to) => {
-                data.push_str(&format!("M{} {}", bp(to.x), bp(to.y)));
-            }
-            PathSegment::Line(to) => {
-                data.push_str(&format!("L{} {}", bp(to.x), bp(to.y)));
-            }
-            PathSegment::Cubic {
-                control1,
-                control2,
-                to,
-            } => {
-                data.push_str(&format!(
-                    "C{} {} {} {} {} {}",
-                    bp(control1.x),
-                    bp(control1.y),
-                    bp(control2.x),
-                    bp(control2.y),
-                    bp(to.x),
-                    bp(to.y),
-                ));
-            }
-            PathSegment::Close => data.push('Z'),
-        }
-    }
+    let data = scene_path_data(start, segments);
     let hex = colour.hex();
     // A translucent paint is written as the channel SVG has for it; opaque,
     // which is almost every path, says nothing at all.
@@ -638,31 +612,188 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
 }
 
 /// A path as SVG data, with y negated: font units grow up, SVG grows down.
+/// One step of a path, in scaled points, with the y sense the caller
+/// means: font outlines grow up and the page grows down.
+enum Cmd {
+    Move(i32, i32),
+    Line(i32, i32),
+    Curve([i32; 6]),
+    Close,
+}
+
+/// A path as SVG data.
 fn path_data(path: &Path) -> String {
-    let mut data = String::new();
+    // Font outlines grow up and the page grows down, so the sign of y is
+    // taken as the number is written.
+    let mut cmds = Vec::with_capacity(path.segments.len());
     for segment in &path.segments {
-        match segment {
-            Segment::MoveTo(x, y) => {
-                data.push_str(&format!("M{} {}", bp(*x), down(*y)));
+        cmds.push(match *segment {
+            Segment::MoveTo(x, y) => Cmd::Move(x, y),
+            Segment::LineTo(x, y) => Cmd::Line(x, y),
+            Segment::CurveTo(a, b, c, d, e, f) => Cmd::Curve([a, b, c, d, e, f]),
+            Segment::Close => Cmd::Close,
+        });
+    }
+    spell(&cmds, true)
+}
+
+/// A path from the scene, in page coordinates.
+fn scene_path_data(start: &prelum_scene::Point, segments: &[PathSegment]) -> String {
+    let mut cmds = Vec::with_capacity(segments.len() + 1);
+    cmds.push(Cmd::Move(start.x, start.y));
+    for segment in segments {
+        cmds.push(match *segment {
+            PathSegment::Move(to) => Cmd::Move(to.x, to.y),
+            PathSegment::Line(to) => Cmd::Line(to.x, to.y),
+            PathSegment::Cubic {
+                control1,
+                control2,
+                to,
+            } => Cmd::Curve([control1.x, control1.y, control2.x, control2.y, to.x, to.y]),
+            PathSegment::Close => Cmd::Close,
+        });
+    }
+    spell(&cmds, false)
+}
+
+/// The path data, in whichever spelling was asked for.
+fn spell(cmds: &[Cmd], flip: bool) -> String {
+    #[cfg(feature = "dvisvgm-paths")]
+    {
+        let _ = flip;
+        return spell_dvisvgm(cmds, flip);
+    }
+    #[cfg(not(feature = "dvisvgm-paths"))]
+    {
+        let mut data = String::new();
+        for cmd in cmds {
+            match *cmd {
+                Cmd::Move(x, y) => {
+                    data.push_str(&format!("M{} {}", bp(x), vertical(y, flip)));
+                }
+                Cmd::Line(x, y) => {
+                    data.push_str(&format!("L{} {}", bp(x), vertical(y, flip)));
+                }
+                Cmd::Curve([a, b, c, d, e, f]) => {
+                    data.push_str(&format!(
+                        "C{} {} {} {} {} {}",
+                        bp(a),
+                        vertical(b, flip),
+                        bp(c),
+                        vertical(d, flip),
+                        bp(e),
+                        vertical(f, flip),
+                    ));
+                }
+                Cmd::Close => data.push('Z'),
             }
-            Segment::LineTo(x, y) => {
-                data.push_str(&format!("L{} {}", bp(*x), down(*y)));
+        }
+        data
+    }
+}
+
+/// A y coordinate in the SVG's sense.
+#[cfg(not(feature = "dvisvgm-paths"))]
+fn vertical(y: i32, flip: bool) -> String {
+    if flip {
+        down(y)
+    } else {
+        bp(y)
+    }
+}
+
+/// The same path the way dvisvgm writes it.
+///
+/// Three differences, all of them spelling: a segment that moves along one
+/// axis is `H` or `V`, a cubic whose first control point mirrors the
+/// previous one's second is `S`, and a number is the shortest form that
+/// keeps six decimals.  The geometry is identical; the point is that a
+/// rasteriser flattening two spellings of one curve lands a hair apart, and
+/// that hair is what is left of the pixel gate.
+#[cfg(feature = "dvisvgm-paths")]
+fn spell_dvisvgm(cmds: &[Cmd], flip: bool) -> String {
+    let at = |s: i32| f64::from(s) * 7200.0 / 7227.0 / 65536.0;
+    let point = |x: i32, y: i32| (at(x), if flip { -at(y) } else { at(y) });
+    let mut data = String::new();
+    let mut current = (0.0, 0.0);
+    let mut control: Option<(f64, f64)> = None;
+    for cmd in cmds {
+        match *cmd {
+            Cmd::Close => {
+                data.push('Z');
+                current = (0.0, 0.0);
+                control = None;
             }
-            Segment::CurveTo(a, b, c, d, e, f) => {
-                data.push_str(&format!(
-                    "C{} {} {} {} {} {}",
-                    bp(*a),
-                    down(*b),
-                    bp(*c),
-                    down(*d),
-                    bp(*e),
-                    down(*f),
-                ));
+            Cmd::Move(x, y) => {
+                let to = point(x, y);
+                data.push('M');
+                push_point(&mut data, to.0, to.1);
+                current = to;
+                control = None;
             }
-            Segment::Close => data.push('Z'),
+            Cmd::Line(x, y) => {
+                let to = point(x, y);
+                if to.1 == current.1 {
+                    data.push('H');
+                    push_number(&mut data, to.0);
+                } else if to.0 == current.0 {
+                    data.push('V');
+                    push_number(&mut data, to.1);
+                } else {
+                    data.push('L');
+                    push_point(&mut data, to.0, to.1);
+                }
+                current = to;
+                control = None;
+            }
+            Cmd::Curve([a, b, c, d, e, f]) => {
+                let (c1, c2, to) = (point(a, b), point(c, d), point(e, f));
+                let mirrored = control.is_some_and(|last| {
+                    (2.0 * current.0 - last.0 - c1.0).abs() < 1e-9
+                        && (2.0 * current.1 - last.1 - c1.1).abs() < 1e-9
+                });
+                if mirrored {
+                    data.push('S');
+                    push_point(&mut data, c2.0, c2.1);
+                } else {
+                    data.push('C');
+                    push_point(&mut data, c1.0, c1.1);
+                    push_point(&mut data, c2.0, c2.1);
+                }
+                push_point(&mut data, to.0, to.1);
+                current = to;
+                control = Some(c2);
+            }
         }
     }
     data
+}
+
+/// A number the way dvisvgm writes one: six decimals at most, no trailing
+/// zeros and no leading zero, so `0.5` is `.5` and `-0.5` is `-.5`.
+#[cfg(feature = "dvisvgm-paths")]
+fn push_number(data: &mut String, value: f64) {
+    let rounded = (value * 1e6).round() / 1e6;
+    let text = format!("{rounded}");
+    let text = match text.strip_prefix("0.") {
+        Some(rest) => format!(".{rest}"),
+        None => match text.strip_prefix("-0.") {
+            Some(rest) => format!("-.{rest}"),
+            None => text,
+        },
+    };
+    // A minus sign separates two numbers by itself; anything else needs a
+    // space.
+    if !data.ends_with(|c: char| c.is_ascii_alphabetic()) && !text.starts_with('-') {
+        data.push(' ');
+    }
+    data.push_str(&text);
+}
+
+#[cfg(feature = "dvisvgm-paths")]
+fn push_point(data: &mut String, x: f64, y: f64) {
+    push_number(data, x);
+    push_number(data, y);
 }
 
 /// A scaled point count in the unit the SVG's `pt` stands for.
@@ -688,6 +819,7 @@ fn bp(s: i32) -> String {
 }
 
 /// A vertical coordinate in the SVG system.
+#[cfg(not(feature = "dvisvgm-paths"))]
 fn down(y: i32) -> String {
     bp(y.saturating_neg())
 }

@@ -72,6 +72,23 @@ fn rule_success_the_writer_does_not_measure() {
     assert!(render(&s).contains(">a</text>"));
 }
 
+#[cfg(feature = "dvisvgm-paths")]
+#[test]
+fn rule_success_a_path_is_shortened_the_way_dvisvgm_shortens_it() {
+    // A segment along one axis is `H` or `V`, a cubic that mirrors the last
+    // control point is `S`, and a number loses its trailing zeros -- the
+    // spelling dvisvgm writes, which is what makes a pixel comparison a
+    // comparison of drawings rather than of text.
+    use prelum_scene::{Colour, Paint};
+    let s = scene(vec![], vec![path(Paint::Stroke, Colour::Rgb(255, 0, 0))], PT, PT);
+    let svg = render(&s);
+    // The test path is a line along x, a line along y and a curve whose
+    // first control point mirrors the last one's second.
+    assert!(svg.contains('H'), "a horizontal segment is H: {svg}");
+    assert!(svg.contains('V'), "a vertical segment is V: {svg}");
+    assert!(!svg.contains("4.981320"), "trailing zeros are trimmed: {svg}");
+}
+
 #[test]
 fn rule_success_a_rule_is_a_filled_rect() {
     let s = scene(
@@ -223,6 +240,7 @@ fn rule_success_a_turned_run_is_drawn_under_a_matrix() {
     assert_eq!(svg.matches("</g>").count(), 1, "{svg}");
 }
 
+#[cfg(not(feature = "dvisvgm-paths"))]
 #[test]
 fn rule_success_an_outline_is_a_path_in_defs() {
     let s = scene(
@@ -306,6 +324,10 @@ fn path(paint: prelum_scene::Paint, colour: prelum_scene::Colour) -> Op {
     }
 }
 
+// The literal spellings below are the writer's own; with the
+// `dvisvgm-paths` feature the same drawing is spelled with `H`/`V`/`S`,
+// and these tests are not the place to pin that.
+#[cfg(not(feature = "dvisvgm-paths"))]
 #[test]
 fn rule_success_a_path_is_drawn_as_a_path_element() {
     // A stroke keeps its colour, its width and its dash pattern; a fill uses

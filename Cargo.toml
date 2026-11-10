@@ -7,6 +7,14 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Write path data the way dvisvgm writes it -- `H`/`V` for a one-axis
+# segment, `S` for a cubic that mirrors the last control point, numbers
+# trimmed to the shortest form -- so that two renderings of one drawing
+# agree pixel for pixel.  Off by default: our own spelling is easier to
+# read in a diff, and the geometry is the same either way.
+dvisvgm-paths = []
+
 [dependencies]
 prelum-box = { path = "../prelum-box" }
 prelum-scene = { path = "../prelum-scene" }
