@@ -272,6 +272,7 @@ fn path(paint: prelum_scene::Paint, colour: prelum_scene::Colour) -> Op {
         colour,
         width: PT / 8,
         dash: Vec::new(),
+        opacity: 1.0,
         span: SourceSpan::SYNTHETIC,
     }
 }
@@ -286,7 +287,7 @@ fn rule_success_a_path_is_drawn_as_a_path_element() {
     let svg = render(&s);
     assert!(
         svg.contains(
-            r##"<path d="M0.0 0.0L9.96265 0.0L9.96265 4.98132C7.97011 5.97758 1.99252 5.97758 0.0 4.98132Z" fill="none" stroke="#ff0000" stroke-width="0.12453"/>"##
+            r##"<path d="M0.0 0.0L9.96265 0.0L9.96265 4.98132C7.97011 5.97758 1.99252 5.97758 0.0 4.98132Z" fill="none" stroke="#ff0000" stroke-width="0.12453" stroke-miterlimit="10"/>"##
         ),
         "{svg}"
     );

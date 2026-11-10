@@ -526,6 +526,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         colour,
         width,
         dash,
+        opacity,
         ..
     } = op
     else {
@@ -559,6 +560,13 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         }
     }
     let hex = colour.hex();
+    // A translucent paint is written as the two channels SVG has for it;
+    // opaque, which is almost every path, stays as it was.
+    let alpha = if (*opacity - 1.0).abs() < 1e-9 {
+        String::new()
+    } else {
+        format!(" fill-opacity=\"{opacity:.4}\" stroke-opacity=\"{opacity:.4}\"")
+    };
     let line = match paint {
         Paint::Fill | Paint::Eofill => {
             let rule = if *paint == Paint::Eofill {
@@ -566,7 +574,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
             } else {
                 ""
             };
-            format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}/>\n")
+            format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{alpha}/>\n")
         }
         Paint::Stroke => {
             let dashes = if dash.is_empty() {
@@ -575,8 +583,12 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 let list: Vec<String> = dash.iter().map(|d| bp(*d)).collect();
                 format!(" stroke-dasharray=\"{}\"", list.join(" "))
             };
+            // PostScript mitres a join up to ten times the line width and
+            // SVG stops at four, so a sharp corner that dvips draws as a
+            // spike comes out bevelled without this.
             format!(
-                "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\"{dashes}/>\n",
+                "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\" \
+                 stroke-miterlimit=\"10\"{dashes}{alpha}/>\n",
                 bp(*width),
             )
         }
