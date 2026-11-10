@@ -43,8 +43,18 @@ fn text(x: i32, y: i32, codes: &[u32], advance: i32) -> Op {
             .iter()
             .map(|&code| PlacedGlyph { code, advance })
             .collect(),
+        matrix: None,
         span: SourceSpan::SYNTHETIC,
     }
+}
+
+/// A text op turned by a matrix, the way a rotated picture's text is.
+fn turned(x: i32, y: i32, matrix: [f64; 6]) -> Op {
+    let mut op = text(x, y, &[u32::from(b'A')], PT);
+    if let Op::Text { matrix: at, .. } = &mut op {
+        *at = Some(matrix);
+    }
+    op
 }
 
 fn render(scene: &Scene) -> String {
@@ -192,6 +202,25 @@ fn render_outlines(scene: &Scene, glyphs: &dyn Glyphs) -> String {
     let mut out = String::new();
     write_outlines(scene, glyphs, &mut out).expect("the scene writes");
     out
+}
+
+#[test]
+fn rule_success_a_turned_run_is_drawn_under_a_matrix() {
+    // dvips draws text under the current transformation, so a glyph in a
+    // rotated picture is drawn rotated about the run's own origin.
+    let s = scene(
+        vec![font(b"cmr10", 10 * PT)],
+        vec![turned(2 * PT, 3 * PT, [0.866025, 0.5, -0.5, 0.866025, 0.0, 0.0])],
+        PT,
+        4 * PT,
+    );
+    let svg = render_outlines(&s, &Triangle);
+    assert!(
+        svg.contains(r##"<g transform="matrix(0.866025 0.500000 -0.500000 0.866025 0.000000 0.000000)">"##),
+        "{svg}"
+    );
+    assert!(svg.contains(r#"<use x="1.99252" y="2.98878""#), "{svg}");
+    assert_eq!(svg.matches("</g>").count(), 1, "{svg}");
 }
 
 #[test]

@@ -445,7 +445,12 @@ fn write_text_op(
             put(out, &line)
         }
         Op::Text {
-            x, y, font, glyphs, ..
+            x,
+            y,
+            font,
+            glyphs,
+            matrix,
+            ..
         } => {
             let mut text = String::with_capacity(glyphs.len());
             let known = scene.font(*font);
@@ -458,6 +463,10 @@ fn write_text_op(
             }
             let name = known.map(|f| escape(&String::from_utf8_lossy(&f.name)));
             let size = known.map_or(0, |f| f.size);
+            let turned = turn(*matrix);
+            if !turned.is_empty() {
+                put(out, &turned)?;
+            }
             let line = format!(
                 "  <text x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\">{text}</text>\n",
                 bp(*x),
@@ -465,7 +474,11 @@ fn write_text_op(
                 name.unwrap_or_default(),
                 bp(size),
             );
-            put(out, &line)
+            put(out, &line)?;
+            if !turned.is_empty() {
+                put(out, "  </g>\n")?;
+            }
+            Ok(())
         }
         Op::Path { .. } => write_path(op, out),
         Op::PageBreak { .. } => Ok(()),
@@ -485,6 +498,7 @@ fn write_outline_op(
             y,
             font,
             glyphs: run,
+            matrix,
             ..
         } => {
             let Some(known) = scene.font(*font) else {
@@ -494,6 +508,10 @@ fn write_outline_op(
                 });
             };
             let mut at = *x;
+            let turned = turn(*matrix);
+            if !turned.is_empty() {
+                put(out, &turned)?;
+            }
             for glyph in run {
                 if glyphs.outline(known, glyph.code).is_none() {
                     return Err(Error::NoOutline {
@@ -510,10 +528,28 @@ fn write_outline_op(
                 put(out, &line)?;
                 at = at.saturating_add(glyph.advance);
             }
+            if !turned.is_empty() {
+                put(out, "  </g>\n")?;
+            }
             Ok(())
         }
         Op::Rect { .. } | Op::Path { .. } => write_text_op(scene, op, None, out),
         Op::PageBreak { .. } => Ok(()),
+    }
+}
+
+/// The `<g transform>` a turned run needs, or nothing when it is upright.
+///
+/// dvips draws text with `moveto` and `show` under the current
+/// transformation, so a glyph in a rotated picture is drawn rotated, and
+/// its coordinates are the program's rather than the page's -- the matrix
+/// is what puts them on the page.
+fn turn(matrix: Option<[f64; 6]>) -> String {
+    match matrix {
+        None => String::new(),
+        Some([a, b, c, d, e, f]) => format!(
+            "  <g transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\">\n"
+        ),
     }
 }
 
