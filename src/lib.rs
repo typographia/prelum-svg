@@ -19,7 +19,6 @@
 
 use core::fmt::{self, Write};
 
-use prelum_box::print_scaled;
 use prelum_scene::{Font, FontId, Op, PageSize, Paint, Scene, Segment as PathSegment};
 use prelum_type1::{Library, Path, Segment};
 
@@ -674,11 +673,18 @@ fn path_data(path: &Path) -> String {
 /// coordinates in big points for that reason, and a comparison against it
 /// needs the same unit.
 fn bp(s: i32) -> String {
-    // 1 bp = 65536 * 7227 / 7200 sp.
-    let magnitude = i64::from(s).abs();
-    let scaled = (magnitude * 7200 + 3613) / 7227;
-    let scaled = i32::try_from(scaled).unwrap_or(i32::MAX);
-    print_scaled(if s < 0 { -scaled } else { scaled })
+    // 1 bp = 65536 * 7227 / 7200 sp.  `docs/07-spec.md` 8.6 asks for six
+    // decimals, which is what dvisvgm prints and ten times finer than
+    // `print_scaled`'s five: at 300 dpi one pixel is four hundredths of a
+    // big point, so the fifth decimal is already below a pixel and the
+    // sixth is there to keep comparisons clean.
+    const UNITS: i128 = 7_227 * 65_536;
+    let magnitude = i128::from(s).abs() * 7_200 * 1_000_000;
+    let scaled = (magnitude + UNITS / 2) / UNITS;
+    let whole = scaled / 1_000_000;
+    let fraction = scaled % 1_000_000;
+    let sign = if s < 0 { "-" } else { "" };
+    format!("{sign}{whole}.{fraction:06}")
 }
 
 /// A vertical coordinate in the SVG system.

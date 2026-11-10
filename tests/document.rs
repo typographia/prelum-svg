@@ -91,7 +91,7 @@ fn a_plain_tex_document_renders() {
     assert!(svg.contains(">Hello</text>"), "{svg}");
     assert!(svg.contains(r#"font-family="cmr10""#), "{svg}");
     // 10 TeX points are 9.96265 big points, and the SVG's `pt` is the big one.
-    assert!(svg.contains(r#"font-size="9.96265""#), "{svg}");
+    assert!(svg.contains(r#"font-size="9.962640""#), "{svg}");
 }
 
 #[test]

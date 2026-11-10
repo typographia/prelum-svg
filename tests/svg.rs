@@ -87,7 +87,7 @@ fn rule_success_a_rule_is_a_filled_rect() {
         2 * PT,
     );
     // One TeX point is 1.00375 big points, and the SVG's `pt` is the big one.
-    let rect = r##"  <rect x="0.0" y="0.99626" width="9.96265" height="0.49814" fill="#000000"/>"##;
+    let rect = r##"  <rect x="0.000000" y="0.996264" width="9.962640" height="0.498132" fill="#000000"/>"##;
     assert!(render(&s).contains(rect));
 }
 
@@ -108,8 +108,8 @@ fn rule_success_a_text_run_is_one_text_element() {
     assert_eq!(svg.matches("<text ").count(), 1);
     assert!(svg.contains(">Hi</text>"));
     assert!(svg.contains(r#"font-family="cmr10""#));
-    assert!(svg.contains(r#"font-size="9.96265""#));
-    assert!(svg.contains(r#"x="0.99626" y="1.99252""#));
+    assert!(svg.contains(r#"font-size="9.962640""#));
+    assert!(svg.contains(r#"x="0.996264" y="1.992528""#));
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn rule_success_a_page_break_ends_a_page() {
     let svg = render(&s);
     assert_eq!(svg.matches("<svg ").count(), 2);
     assert_eq!(svg.matches("</svg>").count(), 2);
-    assert!(svg.contains(r#"viewBox="0 0 0.99626 0.99626""#));
+    assert!(svg.contains(r#"viewBox="0 0 0.996264 0.996264""#));
 }
 
 #[test]
@@ -219,7 +219,7 @@ fn rule_success_a_turned_run_is_drawn_under_a_matrix() {
         svg.contains(r##"<g transform="matrix(0.866025 0.500000 -0.500000 0.866025 0.000000 0.000000)">"##),
         "{svg}"
     );
-    assert!(svg.contains(r#"<use x="1.99252" y="2.98878""#), "{svg}");
+    assert!(svg.contains(r#"<use x="1.992528" y="2.988792""#), "{svg}");
     assert_eq!(svg.matches("</g>").count(), 1, "{svg}");
 }
 
@@ -234,11 +234,11 @@ fn rule_success_an_outline_is_a_path_in_defs() {
     let svg = render_outlines(&s, &Triangle);
     // The glyph is a path in defs, and the page places it with use.
     assert!(
-        svg.contains(r##"<path id="g0-65" d="M0.0 0.0L0.99626 -0.99626Z"/>"##),
+        svg.contains(r##"<path id="g0-65" d="M0.000000 0.000000L0.996264 -0.996264Z"/>"##),
         "{svg}"
     );
     assert!(
-        svg.contains(r##"<use x="1.99252" y="2.98878" xlink:href="#g0-65"/>"##),
+        svg.contains(r##"<use x="1.992528" y="2.988792" xlink:href="#g0-65"/>"##),
         "{svg}"
     );
     assert!(svg.contains(r#"xmlns:xlink="http://www.w3.org/1999/xlink""#));
@@ -257,7 +257,7 @@ fn rule_success_a_glyph_is_defined_once() {
     assert_eq!(svg.matches("<path ").count(), 1, "{svg}");
     assert_eq!(svg.matches("<use ").count(), 2, "{svg}");
     // The second use is one advance further along.
-    assert!(svg.contains(r#"<use x="0.99626" y="0.99626""#), "{svg}");
+    assert!(svg.contains(r#"<use x="0.996264" y="0.996264""#), "{svg}");
 }
 
 #[test]
@@ -316,7 +316,7 @@ fn rule_success_a_path_is_drawn_as_a_path_element() {
     let svg = render(&s);
     assert!(
         svg.contains(
-            r##"<path d="M0.0 0.0L9.96265 0.0L9.96265 4.98132C7.97011 5.97758 1.99252 5.97758 0.0 4.98132Z" fill="none" stroke="#ff0000" stroke-width="0.12453" stroke-miterlimit="10"/>"##
+            r##"<path d="M0.000000 0.000000L9.962640 0.000000L9.962640 4.981320C7.970112 5.977584 1.992528 5.977584 0.000000 4.981320Z" fill="none" stroke="#ff0000" stroke-width="0.124533" stroke-miterlimit="10"/>"##
         ),
         "{svg}"
     );
