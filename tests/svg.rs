@@ -1,7 +1,7 @@
 //! The SVG writer: a scene in, bytes out.
 
 use prelum_box::print_scaled;
-use prelum_scene::{Font, FontId, Op, PlacedGlyph, Scene, SourceSpan};
+use prelum_scene::{Colour, Font, FontId, Op, PlacedGlyph, Scene, SourceSpan};
 use prelum_svg::{char_for, write, write_outlines, Error, Glyphs};
 use prelum_type1::{Path, Segment};
 
@@ -44,6 +44,8 @@ fn text(x: i32, y: i32, codes: &[u32], advance: i32) -> Op {
             .map(|&code| PlacedGlyph { code, advance })
             .collect(),
         matrix: None,
+        colour: Colour::Gray(0),
+        opacity: 1.0,
         span: SourceSpan::SYNTHETIC,
     }
 }

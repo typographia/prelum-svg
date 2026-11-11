@@ -498,6 +498,8 @@ fn write_outline_op(
             font,
             glyphs: run,
             matrix,
+            colour,
+            opacity,
             ..
         } => {
             let Some(known) = scene.font(*font) else {
@@ -511,6 +513,22 @@ fn write_outline_op(
             if !turned.is_empty() {
                 put(out, &turned)?;
             }
+            // dvips draws text in whatever colour the program last set, so
+            // a red node is red through the same path a red curve is.
+            // Black is SVG's default fill, which is what most text is, so
+            // it says nothing.
+            let hex = colour.hex();
+            let faded = (*opacity - 1.0).abs() > 1e-9;
+            let ink = if hex == "#000000" && !faded {
+                String::new()
+            } else {
+                format!(" fill=\"{hex}\"")
+            };
+            let alpha = if faded {
+                format!(" fill-opacity=\"{opacity:.4}\"")
+            } else {
+                String::new()
+            };
             for glyph in run {
                 if glyphs.outline(known, glyph.code).is_none() {
                     return Err(Error::NoOutline {
@@ -518,8 +536,10 @@ fn write_outline_op(
                         code: glyph.code,
                     });
                 }
+                // The order matters to `tools/svg-dvi.py`, which reads the
+                // position from the first three attributes.
                 let line = format!(
-                    "  <use x=\"{}\" y=\"{}\" xlink:href=\"#{}\"/>\n",
+                    "  <use x=\"{}\" y=\"{}\" xlink:href=\"#{}\"{ink}{alpha}/>\n",
                     bp(at),
                     bp(*y),
                     glyph_id(*font, glyph.code),
