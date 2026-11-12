@@ -100,6 +100,8 @@ fn rule_success_a_rule_is_a_filled_rect() {
             y: PT,
             width: 10 * PT,
             height: PT / 2,
+            colour: prelum_scene::Colour::Gray(0),
+            opacity: 1.0,
             span: SourceSpan::SYNTHETIC,
         }],
         10 * PT,

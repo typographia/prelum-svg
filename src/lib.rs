@@ -432,14 +432,29 @@ fn write_text_op(
             y,
             width,
             height,
+            colour,
+            turn,
+            opacity,
             ..
         } => {
+            let alpha = if (*opacity - 1.0).abs() > 1e-9 {
+                format!(" fill-opacity=\"{opacity:.4}\"")
+            } else {
+                String::new()
+            };
+            let turn = match turn {
+                Some([a, b, c, d, e, f]) => {
+                    format!(" transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\"")
+                }
+                None => String::new(),
+            };
             let line = format!(
-                "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#000000\"/>\n",
+                "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"{turn}{alpha}/>\n",
                 bp(*x),
                 bp(*y),
                 bp(*width),
                 bp(*height),
+                colour.hex(),
             );
             put(out, &line)
         }
