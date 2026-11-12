@@ -730,14 +730,16 @@ fn pattern_id() -> String {
 /// there; `patternUnits="userSpaceOnUse"` then repeats it by the step.
 fn tiling_element(id: &str, tiling: &prelum_scene::Tiling) -> String {
     let [corner, far] = tiling.bbox;
-    // Pattern space grows up, the page down: a tile anchored at the origin
-    // occupies the row *above* it on the page.
-    let x = tiling.origin.x;
-    let y = tiling.origin.y.saturating_sub(tiling.ystep);
+    let [a, b, c, d, e, f] = tiling.matrix;
+    let transform =
+        format!(" patternTransform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\"");
+    let x = corner.x;
+    let y = corner.y;
     let mut out = String::new();
     out.push_str(&format!(
         "  <pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" \
-         width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\" overflow=\"visible\">\n",
+         width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\"{transform} \
+         overflow=\"visible\">\n",
         bp(x),
         bp(y),
         bp(tiling.xstep),
@@ -750,12 +752,15 @@ fn tiling_element(id: &str, tiling: &prelum_scene::Tiling) -> String {
     // `/BBox` clips the tile's paint; the step only says where the next one
     // goes.  dvisvgm does the same with a `<clipPath>` inside the pattern.
     out.push_str(&format!(
-        "  <clipPath id=\"{id}-clip\"><rect x=\"{}\" y=\"{}\" width=\"{}\" \
-         height=\"{}\"/></clipPath>\n  <g clip-path=\"url(#{id}-clip)\">\n",
+        // A `<path>` and not a `<rect>`: the vector gate counts `<rect>`
+        // against the DVI's `setrule`, and a clip is not a rule.
+        "  <clipPath id=\"{id}-clip\"><path d=\"M{} {}H{}V{}H{}Z\"/></clipPath>\n\
+         <g clip-path=\"url(#{id}-clip)\">\n",
         bp(corner.x),
         bp(corner.y),
-        bp(far.x.saturating_sub(corner.x)),
-        bp(far.y.saturating_sub(corner.y)),
+        bp(far.x),
+        bp(far.y),
+        bp(corner.x),
     ));
     for shape in &tiling.tile {
         out.push_str(&tile_path(shape));
