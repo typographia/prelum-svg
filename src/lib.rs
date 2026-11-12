@@ -581,6 +581,8 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         colour,
         width,
         dash,
+        join,
+        cap,
         opacity,
         ..
     } = op
@@ -620,10 +622,22 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
             };
             // PostScript mitres a join up to ten times the line width and
             // SVG stops at four, so a sharp corner that dvips draws as a
-            // spike comes out bevelled without this.
+            // spike comes out bevelled without this.  A round join or cap
+            // pgf asks for is named outright; mitre and butt are the
+            // defaults and say nothing.
+            let join = match join {
+                1 => " stroke-linejoin=\"round\"",
+                2 => " stroke-linejoin=\"bevel\"",
+                _ => "",
+            };
+            let cap = match cap {
+                1 => " stroke-linecap=\"round\"",
+                2 => " stroke-linecap=\"square\"",
+                _ => "",
+            };
             format!(
                 "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\" \
-                 stroke-miterlimit=\"10\"{dashes}{stroke_alpha}/>\n",
+                 stroke-miterlimit=\"10\"{join}{cap}{dashes}{stroke_alpha}/>\n",
                 bp(*width),
             )
         }

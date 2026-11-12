@@ -321,6 +321,8 @@ fn path(paint: prelum_scene::Paint, colour: prelum_scene::Colour) -> Op {
         colour,
         width: PT / 8,
         dash: Vec::new(),
+        join: 0,
+        cap: 0,
         opacity: 1.0,
         span: SourceSpan::SYNTHETIC,
     }
