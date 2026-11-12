@@ -630,6 +630,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         join,
         cap,
         opacity,
+        shading,
         ..
     } = op
     else {
@@ -657,7 +658,14 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
             } else {
                 ""
             };
-            format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{fill_alpha}/>\n")
+            if let Some(shading) = shading {
+                let id = gradient_id();
+                let paint = gradient(&id, shading);
+                put(out, &paint)?;
+                format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}/>\n")
+            } else {
+                format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{fill_alpha}/>\n")
+            }
         }
         Paint::Stroke => {
             let dashes = if dash.is_empty() {
@@ -689,6 +697,68 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         }
     };
     put(out, &line)
+}
+
+/// A name no other gradient in this document has.
+fn gradient_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    format!("shade{}", NEXT.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
+/// The `<linearGradient>` or `<radialGradient>` a shaded fill refers to.
+///
+/// It is written where the fill is rather than in `<defs>`: nothing draws a
+/// gradient element, and the writer makes one pass.
+fn gradient(id: &str, shading: &prelum_scene::Shading) -> String {
+    use prelum_scene::Shading;
+    let mut out = String::new();
+    let stops = |stops: &[(f64, prelum_scene::Colour)]| {
+        stops
+            .iter()
+            .map(|(at, colour)| {
+                format!(
+                    "    <stop offset=\"{at:.6}\" stop-color=\"{}\"/>\n",
+                    colour.hex()
+                )
+            })
+            .collect::<String>()
+    };
+    match shading {
+        Shading::Linear { from, to, stops: at } => {
+            out.push_str(&format!(
+                "  <linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" \
+                 x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">\n",
+                bp(from.x),
+                bp(from.y),
+                bp(to.x),
+                bp(to.y),
+            ));
+            out.push_str(&stops(at));
+            out.push_str("  </linearGradient>\n");
+        }
+        Shading::Radial {
+            from,
+            from_radius,
+            to,
+            to_radius,
+            stops: at,
+        } => {
+            out.push_str(&format!(
+                "  <radialGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" \
+                 cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\">\n",
+                bp(to.x),
+                bp(to.y),
+                bp(*to_radius),
+                bp(from.x),
+                bp(from.y),
+            ));
+            let _ = (*from_radius, *to_radius);
+            out.push_str(&stops(at));
+            out.push_str("  </radialGradient>\n");
+        }
+    }
+    out
 }
 
 /// A path as SVG data, with y negated: font units grow up, SVG grows down.
