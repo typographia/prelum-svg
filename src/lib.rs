@@ -352,6 +352,23 @@ fn write_page(
                 put(out, "  </g>\n")?;
                 continue;
             }
+            // A mask's paint is an alpha channel: SVG reads a mask's
+            // luminance, which is the spec's `/Subtype /Luminosity` too.
+            Op::Mask { id, shapes, matrix, .. } => {
+                let [a, b, c, d, e, f] = *matrix;
+                put(
+                    out,
+                    &format!(
+                        "  <mask id=\"mask{id}\" maskUnits=\"userSpaceOnUse\">\n  \
+                         <g transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\">\n"
+                    ),
+                )?;
+                for shape in shapes {
+                    put(out, &mask_shape_path(shape))?;
+                }
+                put(out, "  </g>\n  </mask>\n")?;
+                continue;
+            }
             _ => {}
         }
         match mode {
@@ -523,7 +540,7 @@ fn write_text_op(
         }
         Op::Path { .. } => write_path(op, out),
         // Handled by `write_document`, which owns the group nesting.
-        Op::Clip { .. } | Op::Unclip { .. } => Ok(()),
+        Op::Clip { .. } | Op::Unclip { .. } | Op::Mask { .. } => Ok(()),
         Op::PageBreak { .. } => Ok(()),
     }
 }
@@ -598,7 +615,7 @@ fn write_outline_op(
         }
         Op::Rect { .. } | Op::Path { .. } => write_text_op(scene, op, None, out),
         // Handled by `write_document`, which owns the group nesting.
-        Op::Clip { .. } | Op::Unclip { .. } => Ok(()),
+        Op::Clip { .. } | Op::Unclip { .. } | Op::Mask { .. } => Ok(()),
         Op::PageBreak { .. } => Ok(()),
     }
 }
@@ -633,6 +650,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         shading,
         tiling,
         blend,
+        mask,
         ..
     } = op
     else {
@@ -658,6 +676,9 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
     let blended = blend.as_ref().map_or(String::new(), |mode| {
         format!(" style=\"mix-blend-mode:{}\"", mode.to_lowercase())
     });
+    let masked = mask.map_or(String::new(), |id| {
+        format!(" mask=\"url(#mask{id})\"")
+    });
     let line = match paint {
         Paint::Fill | Paint::Eofill => {
             let rule = if *paint == Paint::Eofill {
@@ -680,7 +701,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 put(out, &paint)?;
                 format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}/>\n")
             } else {
-                format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{fill_alpha}{blended}/>\n")
+                format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{fill_alpha}{blended}{masked}/>\n")
             }
         }
         Paint::Stroke => {
@@ -720,6 +741,42 @@ fn gradient_id() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     format!("shade{}", NEXT.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
+/// One path of a transparency mask; a mask reads luminance, so the paint's
+/// colour is written as its grey.
+fn mask_shape_path(shape: &prelum_scene::MaskShape) -> String {
+    let data = scene_path_data(&shape.start, &shape.segments);
+    let mut out = String::new();
+    let fill = match &shape.shading {
+        Some(shading) => {
+            let id = gradient_id();
+            out.push_str(&gradient(&id, shading));
+            format!("url(#{id})")
+        }
+        None => {
+            let grey = match shape.colour {
+                prelum_scene::Colour::Gray(g) => g,
+                prelum_scene::Colour::Rgb(r, g, b) => {
+                    (0.299 * f32::from(r) + 0.587 * f32::from(g)
+                        + 0.114 * f32::from(b))
+                        .round() as u8
+                }
+            };
+            format!("#{grey:02x}{grey:02x}{grey:02x}")
+        }
+    };
+    match shape.paint {
+        prelum_scene::Paint::Fill | prelum_scene::Paint::Eofill => out.push_str(&format!(
+            "  <path d=\"{data}\" fill=\"{fill}\"/>\n"
+        )),
+        prelum_scene::Paint::Stroke => out.push_str(&format!(
+            "  <path d=\"{data}\" fill=\"none\" stroke=\"{fill}\" \
+             stroke-width=\"{}\" stroke-miterlimit=\"10\"/>\n",
+            bp(shape.width),
+        )),
+    }
+    out
 }
 
 /// A name no other pattern in this document has.
