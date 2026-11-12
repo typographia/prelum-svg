@@ -114,6 +114,57 @@ fn rule_success_a_rule_is_a_filled_rect() {
 }
 
 #[test]
+fn a_tiled_fill_refers_to_a_pattern() {
+    let s = scene(
+        vec![],
+        vec![Op::Path {
+            start: prelum_scene::Point { x: 0, y: 0 },
+            segments: vec![
+                prelum_scene::Segment::Line(prelum_scene::Point { x: 10 * PT, y: 0 }),
+                prelum_scene::Segment::Line(prelum_scene::Point {
+                    x: 10 * PT,
+                    y: 10 * PT,
+                }),
+                prelum_scene::Segment::Close,
+            ],
+            paint: prelum_scene::Paint::Fill,
+            colour: prelum_scene::Colour::Gray(0),
+            width: 0,
+            dash: Vec::new(),
+            join: 0,
+            cap: 0,
+            opacity: 1.0,
+            shading: None,
+            tiling: Some(prelum_scene::Tiling {
+                bbox: [
+                    prelum_scene::Point { x: 0, y: 0 },
+                    prelum_scene::Point { x: PT, y: PT },
+                ],
+                xstep: PT,
+                ystep: PT,
+                tile: vec![prelum_scene::TileShape {
+                    start: prelum_scene::Point { x: 0, y: 0 },
+                    segments: vec![prelum_scene::Segment::Line(prelum_scene::Point {
+                        x: PT,
+                        y: 0,
+                    })],
+                    paint: prelum_scene::Paint::Stroke,
+                    colour: prelum_scene::Colour::Gray(0),
+                    width: 0,
+                    opacity: 1.0,
+                }],
+            }),
+            span: SourceSpan::SYNTHETIC,
+        }],
+        10 * PT,
+        10 * PT,
+    );
+    let svg = render(&s);
+    assert!(svg.contains("<pattern id=\"tile1\""), "{svg}");
+    assert!(svg.contains("fill=\"url(#tile1)\""));
+}
+
+#[test]
 fn rule_success_a_text_run_is_one_text_element() {
     let s = scene(
         vec![font(b"cmr10", 10 * PT)],
@@ -328,6 +379,7 @@ fn path(paint: prelum_scene::Paint, colour: prelum_scene::Colour) -> Op {
         cap: 0,
         opacity: 1.0,
         shading: None,
+        tiling: None,
         span: SourceSpan::SYNTHETIC,
     }
 }

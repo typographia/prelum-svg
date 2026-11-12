@@ -631,6 +631,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         cap,
         opacity,
         shading,
+        tiling,
         ..
     } = op
     else {
@@ -658,6 +659,15 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
             } else {
                 ""
             };
+            if let Some(tiling) = tiling {
+                let id = pattern_id();
+                let pattern = tiling_element(&id, tiling);
+                put(out, &pattern)?;
+                return put(
+                    out,
+                    &format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}/>\n"),
+                );
+            }
             if let Some(shading) = shading {
                 let id = gradient_id();
                 let paint = gradient(&id, shading);
@@ -704,6 +714,64 @@ fn gradient_id() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     format!("shade{}", NEXT.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
+/// A name no other pattern in this document has.
+fn pattern_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    format!("tile{}", NEXT.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
+/// The `<pattern>` a tiled fill refers to.
+///
+/// The tile's paths are in page coordinates, so the pattern is anchored at
+/// the tile's own corner and the group inside it moves the page's origin
+/// there; `patternUnits="userSpaceOnUse"` then repeats it by the step.
+fn tiling_element(id: &str, tiling: &prelum_scene::Tiling) -> String {
+    let [corner, _] = tiling.bbox;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "  <pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" \
+         width=\"{}\" height=\"{}\">\n  <g transform=\"translate({} {})\">\n",
+        bp(corner.x),
+        bp(corner.y),
+        bp(tiling.xstep),
+        bp(tiling.ystep),
+        bp(-corner.x),
+        bp(-corner.y),
+    ));
+    for shape in &tiling.tile {
+        out.push_str(&tile_path(shape));
+    }
+    out.push_str("  </g>\n  </pattern>\n");
+    out
+}
+
+/// One path of a tile, in the same terms a page path is written.
+fn tile_path(shape: &prelum_scene::TileShape) -> String {
+    let data = scene_path_data(&shape.start, &shape.segments);
+    let hex = shape.colour.hex();
+    let alpha = if (shape.opacity - 1.0).abs() > 1e-9 {
+        format!(" fill-opacity=\"{:.4}\"", shape.opacity)
+    } else {
+        String::new()
+    };
+    match shape.paint {
+        prelum_scene::Paint::Fill | prelum_scene::Paint::Eofill => {
+            let rule = if shape.paint == prelum_scene::Paint::Eofill {
+                " fill-rule=\"evenodd\""
+            } else {
+                ""
+            };
+            format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{alpha}/>\n")
+        }
+        prelum_scene::Paint::Stroke => format!(
+            "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\" \
+             stroke-miterlimit=\"10\"{alpha}/>\n",
+            bp(shape.width),
+        ),
+    }
 }
 
 /// The `<linearGradient>` or `<radialGradient>` a shaded fill refers to.
