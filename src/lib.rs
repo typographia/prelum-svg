@@ -733,18 +733,20 @@ fn tiling_element(id: &str, tiling: &prelum_scene::Tiling) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "  <pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" \
-         width=\"{}\" height=\"{}\">\n  <g transform=\"translate({} {})\">\n",
+         width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\" overflow=\"visible\">\n",
         bp(corner.x),
         bp(corner.y),
         bp(tiling.xstep),
         bp(tiling.ystep),
-        bp(-corner.x),
-        bp(-corner.y),
+        bp(corner.x),
+        bp(corner.y),
+        bp(tiling.xstep),
+        bp(tiling.ystep),
     ));
     for shape in &tiling.tile {
         out.push_str(&tile_path(shape));
     }
-    out.push_str("  </g>\n  </pattern>\n");
+    out.push_str("  </pattern>\n");
     out
 }
 
