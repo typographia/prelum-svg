@@ -101,6 +101,7 @@ fn rule_success_a_rule_is_a_filled_rect() {
             width: 10 * PT,
             height: PT / 2,
             colour: prelum_scene::Colour::Gray(0),
+            turn: None,
             opacity: 1.0,
             span: SourceSpan::SYNTHETIC,
         }],
@@ -326,6 +327,7 @@ fn path(paint: prelum_scene::Paint, colour: prelum_scene::Colour) -> Op {
         join: 0,
         cap: 0,
         opacity: 1.0,
+        shading: None,
         span: SourceSpan::SYNTHETIC,
     }
 }
