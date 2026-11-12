@@ -140,6 +140,7 @@ fn a_tiled_fill_refers_to_a_pattern() {
                     prelum_scene::Point { x: 0, y: 0 },
                     prelum_scene::Point { x: PT, y: PT },
                 ],
+                origin: prelum_scene::Point { x: 0, y: PT },
                 xstep: PT,
                 ystep: PT,
                 tile: vec![prelum_scene::TileShape {
