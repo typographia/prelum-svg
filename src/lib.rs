@@ -632,6 +632,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         opacity,
         shading,
         tiling,
+        blend,
         ..
     } = op
     else {
@@ -652,6 +653,11 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
     } else {
         String::new()
     };
+    // `mix-blend-mode` is CSS, and the names pgf sends are PDF's, which
+    // differ only in case.
+    let blended = blend.as_ref().map_or(String::new(), |mode| {
+        format!(" style=\"mix-blend-mode:{}\"", mode.to_lowercase())
+    });
     let line = match paint {
         Paint::Fill | Paint::Eofill => {
             let rule = if *paint == Paint::Eofill {
@@ -674,7 +680,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 put(out, &paint)?;
                 format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}/>\n")
             } else {
-                format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{fill_alpha}/>\n")
+                format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{fill_alpha}{blended}/>\n")
             }
         }
         Paint::Stroke => {

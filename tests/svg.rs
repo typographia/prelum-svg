@@ -140,7 +140,7 @@ fn a_tiled_fill_refers_to_a_pattern() {
                     prelum_scene::Point { x: 0, y: 0 },
                     prelum_scene::Point { x: PT, y: PT },
                 ],
-                origin: prelum_scene::Point { x: 0, y: PT },
+                matrix: [1.0, 0.0, 0.0, -1.0, 0.0, PT as f64],
                 xstep: PT,
                 ystep: PT,
                 tile: vec![prelum_scene::TileShape {
@@ -155,6 +155,7 @@ fn a_tiled_fill_refers_to_a_pattern() {
                     opacity: 1.0,
                 }],
             }),
+            blend: None,
             span: SourceSpan::SYNTHETIC,
         }],
         10 * PT,
@@ -381,6 +382,7 @@ fn path(paint: prelum_scene::Paint, colour: prelum_scene::Colour) -> Op {
         opacity: 1.0,
         shading: None,
         tiling: None,
+        blend: None,
         span: SourceSpan::SYNTHETIC,
     }
 }
