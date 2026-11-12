@@ -326,7 +326,34 @@ fn write_page(
             write_defs(scene, ops, *fonts, embedded, Some(*fonts), out)?;
         }
     }
+    let mut clips = 0u32;
     for op in ops {
+        // A clip is a group the ops after it live in, closed by `Unclip`;
+        // SVG wants its `<clipPath>` in the document, and putting it just
+        // before the group that uses it is the cheapest way to keep the
+        // streaming writer a single pass.
+        match op {
+            Op::Clip {
+                start,
+                segments,
+                even_odd,
+                ..
+            } => {
+                clips += 1;
+                let rule = if *even_odd { " clip-rule=\"evenodd\"" } else { "" };
+                let line = format!(
+                    "  <clipPath id=\"clip{clips}\"><path d=\"{}\"{rule}/></clipPath>\n  <g clip-path=\"url(#clip{clips})\">\n",
+                    scene_path_data(start, segments),
+                );
+                put(out, &line)?;
+                continue;
+            }
+            Op::Unclip { .. } => {
+                put(out, "  </g>\n")?;
+                continue;
+            }
+            _ => {}
+        }
         match mode {
             Mode::Text => write_text_op(scene, op, None, out)?,
             Mode::Outlines { glyphs } => write_outline_op(scene, op, *glyphs, out)?,
@@ -495,6 +522,8 @@ fn write_text_op(
             Ok(())
         }
         Op::Path { .. } => write_path(op, out),
+        // Handled by `write_document`, which owns the group nesting.
+        Op::Clip { .. } | Op::Unclip { .. } => Ok(()),
         Op::PageBreak { .. } => Ok(()),
     }
 }
@@ -568,6 +597,8 @@ fn write_outline_op(
             Ok(())
         }
         Op::Rect { .. } | Op::Path { .. } => write_text_op(scene, op, None, out),
+        // Handled by `write_document`, which owns the group nesting.
+        Op::Clip { .. } | Op::Unclip { .. } => Ok(()),
         Op::PageBreak { .. } => Ok(()),
     }
 }
