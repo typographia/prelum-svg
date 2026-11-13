@@ -646,6 +646,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
         dash,
         join,
         cap,
+        miter,
         opacity,
         shading,
         tiling,
@@ -711,16 +712,12 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 let list: Vec<String> = dash.iter().map(|d| bp(*d)).collect();
                 format!(" stroke-dasharray=\"{}\"", list.join(" "))
             };
-            // PostScript mitres a join up to ten times the line width and
-            // SVG stops at four, so a sharp corner that dvips draws as a
-            // spike comes out bevelled without this.  A round join or cap
-            // pgf asks for is named outright; mitre and butt are the
-            // defaults and say nothing.
-            let join = match join {
-                1 => " stroke-linejoin=\"round\"",
-                2 => " stroke-linejoin=\"bevel\"",
-                _ => "",
-            };
+            // PostScript mitres a join up to its `setmiterlimit` (ten by
+            // default) and SVG stops at four, so a sharp corner that dvips
+            // draws as a spike comes out bevelled without this.  The number
+            // is the one the page asked for: `miter limit=25` in TikZ is a
+            // 19-times mitre, and ten would cut it off.
+            let join = join_attribute(*join);
             let cap = match cap {
                 1 => " stroke-linecap=\"round\"",
                 2 => " stroke-linecap=\"square\"",
@@ -728,8 +725,9 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
             };
             format!(
                 "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\" \
-                 stroke-miterlimit=\"10\"{join}{cap}{dashes}{stroke_alpha}/>\n",
+                 stroke-miterlimit=\"{miter}\"{join}{cap}{dashes}{stroke_alpha}/>\n",
                 bp(*width),
+                miter = number(*miter),
             )
         }
     };
@@ -772,8 +770,10 @@ fn mask_shape_path(shape: &prelum_scene::MaskShape) -> String {
         )),
         prelum_scene::Paint::Stroke => out.push_str(&format!(
             "  <path d=\"{data}\" fill=\"none\" stroke=\"{fill}\" \
-             stroke-width=\"{}\" stroke-miterlimit=\"10\"/>\n",
+             stroke-width=\"{}\" stroke-miterlimit=\"{}\"{join}/>\n",
             bp(shape.width),
+            number(shape.miter),
+            join = join_attribute(shape.join),
         )),
     }
     out
@@ -852,8 +852,10 @@ fn tile_path(shape: &prelum_scene::TileShape) -> String {
         }
         prelum_scene::Paint::Stroke => format!(
             "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\" \
-             stroke-miterlimit=\"10\"{alpha}/>\n",
+             stroke-miterlimit=\"{}\"{join}{alpha}/>\n",
             bp(shape.width),
+            number(shape.miter),
+            join = join_attribute(shape.join),
         ),
     }
 }
@@ -1105,6 +1107,29 @@ fn push_point(data: &mut String, x: f64, y: f64) {
 /// large -- 4.8 px at 150 dpi across a letter page.  `dvisvgm` writes its
 /// coordinates in big points for that reason, and a comparison against it
 /// needs the same unit.
+/// A plain number, as an attribute value: a mitre limit is a ratio, not a
+/// length, so it never takes a unit.  Trailing zeros are trimmed because
+/// these are read by people as often as by renderers.
+fn number(v: f64) -> String {
+    let text = format!("{v:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-0" {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// The `stroke-linejoin` a join code asks for: mitre is SVG's default and
+/// says nothing.
+fn join_attribute(join: u8) -> &'static str {
+    match join {
+        1 => " stroke-linejoin=\"round\"",
+        2 => " stroke-linejoin=\"bevel\"",
+        _ => "",
+    }
+}
+
 fn bp(s: i32) -> String {
     // 1 bp = 65536 * 7227 / 7200 sp.  `docs/07-spec.md` 8.6 asks for six
     // decimals, which is what dvisvgm prints and ten times finer than
