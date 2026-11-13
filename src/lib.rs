@@ -359,10 +359,18 @@ fn write_page(
                 opacity, matrix, ..
             } => {
                 let [a, b, c, d, e, f] = *matrix;
+                // An opaque group says nothing: its transform still places
+                // the form, but `opacity="1"` is the default and would
+                // count as an alpha the reference does not draw.
+                let alpha = if (*opacity - 1.0).abs() > 1e-9 {
+                    format!(" opacity=\"{opacity:.4}\"")
+                } else {
+                    String::new()
+                };
                 put(
                     out,
                     &format!(
-                        "  <g opacity=\"{opacity:.4}\" \
+                        "  <g{alpha} \
                          transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\">\n"
                     ),
                 )?;
