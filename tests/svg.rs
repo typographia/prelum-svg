@@ -156,6 +156,7 @@ fn a_tiled_fill_refers_to_a_pattern() {
                 }],
             }),
             blend: None,
+            mask: None,
             span: SourceSpan::SYNTHETIC,
         }],
         10 * PT,
@@ -383,6 +384,7 @@ fn path(paint: prelum_scene::Paint, colour: prelum_scene::Colour) -> Op {
         shading: None,
         tiling: None,
         blend: None,
+        mask: None,
         span: SourceSpan::SYNTHETIC,
     }
 }
