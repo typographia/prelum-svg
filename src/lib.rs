@@ -352,6 +352,26 @@ fn write_page(
                 put(out, "  </g>\n")?;
                 continue;
             }
+            // A transparency group is one SVG group: the paint inside was
+            // drawn opaque and `opacity` composites the whole of it, which
+            // is what keeps two crossing strokes from darkening.
+            Op::Group {
+                opacity, matrix, ..
+            } => {
+                let [a, b, c, d, e, f] = *matrix;
+                put(
+                    out,
+                    &format!(
+                        "  <g opacity=\"{opacity:.4}\" \
+                         transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\">\n"
+                    ),
+                )?;
+                continue;
+            }
+            Op::EndGroup { .. } => {
+                put(out, "  </g>\n")?;
+                continue;
+            }
             // A mask's paint is an alpha channel: SVG reads a mask's
             // luminance, which is the spec's `/Subtype /Luminosity` too.
             Op::Mask { id, shapes, matrix, .. } => {
@@ -540,7 +560,11 @@ fn write_text_op(
         }
         Op::Path { .. } => write_path(op, out),
         // Handled by `write_document`, which owns the group nesting.
-        Op::Clip { .. } | Op::Unclip { .. } | Op::Mask { .. } => Ok(()),
+        Op::Clip { .. }
+        | Op::Unclip { .. }
+        | Op::Mask { .. }
+        | Op::Group { .. }
+        | Op::EndGroup { .. } => Ok(()),
         Op::PageBreak { .. } => Ok(()),
     }
 }
@@ -615,7 +639,11 @@ fn write_outline_op(
         }
         Op::Rect { .. } | Op::Path { .. } => write_text_op(scene, op, None, out),
         // Handled by `write_document`, which owns the group nesting.
-        Op::Clip { .. } | Op::Unclip { .. } | Op::Mask { .. } => Ok(()),
+        Op::Clip { .. }
+        | Op::Unclip { .. }
+        | Op::Mask { .. }
+        | Op::Group { .. }
+        | Op::EndGroup { .. } => Ok(()),
         Op::PageBreak { .. } => Ok(()),
     }
 }

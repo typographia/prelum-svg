@@ -429,3 +429,31 @@ fn rule_failure_a_path_is_drawn_as_a_path_element_1() {
     let s = scene(vec![], vec![path(Paint::Eofill, Colour::Gray(0))], PT, PT);
     assert!(render(&s).contains(r#"fill-rule="evenodd"/>"#), "{s:?}");
 }
+
+#[test]
+fn rule_success_a_transparency_group_is_one_g_element() {
+    // pgf places a transparency group as one object, so the writer emits
+    // one `<g opacity>`: the paint inside is drawn opaque and the group is
+    // composited once, which is what keeps two crossing strokes from
+    // darkening where they cross.
+    use prelum_scene::{Colour, Paint};
+    let s = scene(
+        vec![],
+        vec![
+            Op::Group {
+                opacity: 0.5,
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                span: SourceSpan::SYNTHETIC,
+            },
+            path(Paint::Stroke, Colour::Gray(0)),
+            Op::EndGroup {
+                span: SourceSpan::SYNTHETIC,
+            },
+        ],
+        PT,
+        PT,
+    );
+    let svg = render(&s);
+    assert!(svg.contains("<g opacity=\"0.5000\""), "{svg}");
+    assert_eq!(svg.matches("</g>").count(), 1, "{svg}");
+}
