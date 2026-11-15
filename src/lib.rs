@@ -729,14 +729,14 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 put(out, &pattern)?;
                 return put(
                     out,
-                    &format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}/>\n"),
+                    &format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}{masked}/>\n"),
                 );
             }
             if let Some(shading) = shading {
                 let id = gradient_id();
                 let paint = gradient(&id, shading);
                 put(out, &paint)?;
-                format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}/>\n")
+                format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}{masked}/>\n")
             } else {
                 format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{fill_alpha}{blended}{masked}/>\n")
             }
@@ -761,7 +761,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
             };
             format!(
                 "  <path d=\"{data}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\" \
-                 stroke-miterlimit=\"{miter}\"{join}{cap}{dashes}{stroke_alpha}/>\n",
+                 stroke-miterlimit=\"{miter}\"{join}{cap}{dashes}{stroke_alpha}{masked}/>\n",
                 bp(*width),
                 miter = number(*miter),
             )
