@@ -230,8 +230,23 @@ fn plan(scene: &Scene, fonts: &Library, embed: &dyn Embeddable) -> (Vec<FontId>,
 /// and a `quotedblright` is a right quote, not a straight one.  A code with no
 /// name the table knows falls back to the ASCII reading, which is what a font
 /// without a program leaves.
+/// Every op a page draws, with the contents of its masks among them.
+///
+/// A fading made from a picture keeps its box's glyphs inside the mask, and
+/// those glyphs still need their outlines and their font subset.
+fn all_ops(ops: &[Op]) -> Vec<&Op> {
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        out.push(op);
+        if let Op::Mask { ops, .. } = op {
+            out.extend(ops.iter());
+        }
+    }
+    out
+}
+
 fn characters(
-    ops: &[Op],
+    ops: &[&Op],
     id: FontId,
     font: &Font,
     fonts: &Library,
@@ -242,7 +257,7 @@ fn characters(
             font: set_in,
             glyphs,
             ..
-        } = op
+        } = *op
         else {
             continue;
         };
@@ -299,6 +314,28 @@ fn write_document(scene: &Scene, mode: &Mode<'_>, out: &mut dyn Write) -> Result
 }
 
 /// One page: the header, the definitions, the ops, and the closing tag.
+/// One drawing op, in whichever of the three modes is in force.
+///
+/// A mask's content goes through here too, which is why it is a function and
+/// not a block at the bottom of the page loop.
+fn write_drawing(
+    scene: &Scene,
+    op: &Op,
+    mode: &Mode<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    match mode {
+        Mode::Text => write_text_op(scene, op, None, out),
+        Mode::Outlines { glyphs } => write_outline_op(scene, op, *glyphs, out),
+        Mode::Embedded { fonts, embedded } => match op {
+            Op::Text { font, .. } if !embedded.contains(font) => {
+                write_outline_op(scene, op, *fonts, out)
+            }
+            _ => write_text_op(scene, op, Some(*fonts), out),
+        },
+    }
+}
+
 fn write_page(
     scene: &Scene,
     size: PageSize,
@@ -319,11 +356,12 @@ fn write_page(
             "<svg xmlns=\"http://www.w3.org/2000/svg\"{xlink} version=\"1.1\" width=\"{width}pt\" height=\"{height}pt\" viewBox=\"0 0 {width} {height}\">\n"
         ),
     )?;
+    let flat = all_ops(ops);
     match mode {
         Mode::Text => {}
-        Mode::Outlines { glyphs } => write_defs(scene, ops, *glyphs, &[], None, out)?,
+        Mode::Outlines { glyphs } => write_defs(scene, &flat, *glyphs, &[], None, out)?,
         Mode::Embedded { fonts, embedded } => {
-            write_defs(scene, ops, *fonts, embedded, Some(*fonts), out)?;
+            write_defs(scene, &flat, *fonts, embedded, Some(*fonts), out)?;
         }
     }
     let mut clips = 0u32;
@@ -382,40 +420,50 @@ fn write_page(
             }
             // A mask's paint is an alpha channel: SVG reads a mask's
             // luminance, which is the spec's `/Subtype /Luminosity` too.
-            Op::Mask { id, shapes, matrix, .. } => {
+            Op::Mask {
+                id,
+                shapes,
+                ops: boxed,
+                matrix,
+                ..
+            } => {
                 let [a, b, c, d, e, f] = *matrix;
                 put(
                     out,
-                    &format!(
-                        "  <mask id=\"mask{id}\" maskUnits=\"userSpaceOnUse\">\n  \
-                         <g transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\">\n"
-                    ),
+                    &format!("  <mask id=\"mask{id}\" maskUnits=\"userSpaceOnUse\">\n"),
                 )?;
-                for shape in shapes {
-                    put(out, &mask_shape_path(shape))?;
+                if !shapes.is_empty() || !boxed.is_empty() {
+                    put(
+                        out,
+                        &format!(
+                            "  <g transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\">\n"
+                        ),
+                    )?;
+                    for shape in shapes {
+                        put(out, &mask_shape_path(shape))?;
+                    }
+                    // The box a fading was made from was drawn where the
+                    // driver put it -- at the page's corner -- and the
+                    // matrix is what moves it to the use site, exactly as it
+                    // moves the shapes.
+                    for op in boxed {
+                        write_drawing(scene, op, mode, out)?;
+                    }
+                    put(out, "  </g>\n")?;
                 }
-                put(out, "  </g>\n  </mask>\n")?;
+                put(out, "  </mask>\n")?;
                 continue;
             }
             _ => {}
         }
-        match mode {
-            Mode::Text => write_text_op(scene, op, None, out)?,
-            Mode::Outlines { glyphs } => write_outline_op(scene, op, *glyphs, out)?,
-            Mode::Embedded { fonts, embedded } => match op {
-                Op::Text { font, .. } if !embedded.contains(font) => {
-                    write_outline_op(scene, op, *fonts, out)?;
-                }
-                _ => write_text_op(scene, op, Some(*fonts), out)?,
-            },
-        }
+        write_drawing(scene, op, mode, out)?;
     }
     put(out, "</svg>\n")
 }
 /// The `@font-face` rule for one font: the subset, as a data URI.
 fn write_face(
     scene: &Scene,
-    ops: &[Op],
+    ops: &[&Op],
     id: FontId,
     fonts: &Library,
     out: &mut dyn Write,
@@ -445,7 +493,7 @@ fn write_face(
 /// because the browser draws them from the font that `embed` carries.
 fn write_defs(
     scene: &Scene,
-    ops: &[Op],
+    ops: &[&Op],
     glyphs: &dyn Glyphs,
     text: &[FontId],
     embed: Option<&Library>,
@@ -461,7 +509,7 @@ fn write_defs(
     for op in ops {
         let Op::Text {
             font, glyphs: run, ..
-        } = op
+        } = *op
         else {
             continue;
         };
