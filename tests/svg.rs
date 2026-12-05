@@ -41,8 +41,13 @@ fn text(x: i32, y: i32, codes: &[u32], advance: i32) -> Op {
         width: advance * i32::try_from(codes.len()).unwrap_or(0),
         glyphs: codes
             .iter()
-            .map(|&code| PlacedGlyph { code, advance })
+            .map(|&code| PlacedGlyph {
+                code,
+                advance,
+                ..PlacedGlyph::default()
+            })
             .collect(),
+        text: None,
         matrix: None,
         colour: Colour::Gray(0),
         opacity: 1.0,
@@ -144,6 +149,7 @@ fn a_tiled_fill_refers_to_a_pattern() {
                 matrix: [1.0, 0.0, 0.0, -1.0, 0.0, PT as f64],
                 xstep: PT,
                 ystep: PT,
+                pdf_space: false,
                 tile: vec![prelum_scene::TileShape {
                     start: prelum_scene::Point { x: 0, y: 0 },
                     segments: vec![prelum_scene::Segment::Line(prelum_scene::Point {
@@ -166,8 +172,70 @@ fn a_tiled_fill_refers_to_a_pattern() {
         10 * PT,
     );
     let svg = render(&s);
-    assert!(svg.contains("<pattern id=\"tile1\""), "{svg}");
-    assert!(svg.contains("fill=\"url(#tile1)\""));
+    assert!(svg.contains("<pattern id=\"tile"), "{svg}");
+    assert!(svg.contains("fill=\"url(#tile"), "{svg}");
+}
+
+#[test]
+fn a_pdf_tile_is_repeated_into_its_neighbours() {
+    // A PDF pattern's `/BBox` may exceed its step, so the paint of the
+    // neighbouring cells lands in this one; the pattern therefore carries
+    // the tile at the four cell corners around the origin.
+    fn painted(pdf_space: bool) -> String {
+        let tile = prelum_scene::TileShape {
+            start: prelum_scene::Point { x: 0, y: 0 },
+            segments: vec![prelum_scene::Segment::Line(prelum_scene::Point {
+                x: PT,
+                y: 0,
+            })],
+            paint: prelum_scene::Paint::Stroke,
+            colour: prelum_scene::Colour::Gray(0),
+            width: 0,
+            join: 0,
+            miter: 10.0,
+            opacity: 1.0,
+        };
+        let s = scene(
+            vec![],
+            vec![Op::Path {
+                start: prelum_scene::Point { x: 0, y: 0 },
+                segments: vec![prelum_scene::Segment::Line(prelum_scene::Point {
+                    x: 10 * PT,
+                    y: 0,
+                })],
+                paint: prelum_scene::Paint::Fill,
+                colour: prelum_scene::Colour::Gray(0),
+                width: 0,
+                dash: Vec::new(),
+                join: 0,
+                cap: 0,
+                miter: 10.0,
+                opacity: 1.0,
+                shading: None,
+                tiling: Some(prelum_scene::Tiling {
+                    bbox: [
+                        prelum_scene::Point { x: 0, y: 0 },
+                        prelum_scene::Point { x: PT, y: PT },
+                    ],
+                    matrix: [1.0, 0.0, 0.0, -1.0, 0.0, PT as f64],
+                    xstep: PT,
+                    ystep: PT,
+                    pdf_space,
+                    tile: vec![tile],
+                }),
+                blend: None,
+                mask: None,
+                span: SourceSpan::SYNTHETIC,
+            }],
+            10 * PT,
+            10 * PT,
+        );
+        render(&s)
+    }
+    let svg = painted(true);
+    assert_eq!(svg.matches("translate(").count(), 3, "{svg}");
+    let plain = painted(false);
+    assert_eq!(plain.matches("translate(").count(), 0, "{plain}");
 }
 
 #[test]

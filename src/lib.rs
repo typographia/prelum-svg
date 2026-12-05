@@ -19,7 +19,7 @@
 
 use core::fmt::{self, Write};
 
-use prelum_scene::{Font, FontId, Op, PageSize, Paint, Scene, Segment as PathSegment};
+use prelum_scene::{CodeSpace, Font, FontId, Op, PageSize, Paint, Scene, Segment as PathSegment};
 use prelum_type1::{Library, Path, Segment};
 
 /// The outlines a scene's glyphs need.
@@ -250,6 +250,7 @@ fn characters(
     id: FontId,
     font: &Font,
     fonts: &Library,
+    space: CodeSpace,
 ) -> Result<Vec<prelum_woff2::Char>, Error> {
     let mut chars = Vec::new();
     for op in ops {
@@ -265,6 +266,14 @@ fn characters(
             continue;
         }
         for glyph in glyphs {
+            // A glyph id has no character to write; the shaped string is
+            // phase 2 (docs/12 7.1).
+            if space == CodeSpace::GlyphId {
+                return Err(Error::NoUnicode {
+                    font: id,
+                    code: glyph.code,
+                });
+            }
             let ch =
                 char_for_font(Some(fonts), Some(font), glyph.code).ok_or(Error::NoUnicode {
                     font: id,
@@ -365,6 +374,12 @@ fn write_page(
         }
     }
     let mut clips = 0u32;
+    // Groups a page leaves open.  The interpreter closes a clip when the
+    // scope that opened it ends, but a page can end with one still open --
+    // a fading's clip whose fill never came -- and an unbalanced `<g>` is
+    // not a document any rasteriser reads.  Closing them here says what the
+    // page drew without pretending the clip was never there.
+    let mut open_groups = 0u32;
     for op in ops {
         // A clip is a group the ops after it live in, closed by `Unclip`;
         // SVG wants its `<clipPath>` in the document, and putting it just
@@ -378,6 +393,7 @@ fn write_page(
                 ..
             } => {
                 clips += 1;
+                open_groups += 1;
                 let rule = if *even_odd { " clip-rule=\"evenodd\"" } else { "" };
                 let line = format!(
                     "  <clipPath id=\"clip{clips}\"><path d=\"{}\"{rule}/></clipPath>\n  <g clip-path=\"url(#clip{clips})\">\n",
@@ -387,6 +403,7 @@ fn write_page(
                 continue;
             }
             Op::Unclip { .. } => {
+                open_groups = open_groups.saturating_sub(1);
                 put(out, "  </g>\n")?;
                 continue;
             }
@@ -405,6 +422,7 @@ fn write_page(
                 } else {
                     String::new()
                 };
+                open_groups += 1;
                 put(
                     out,
                     &format!(
@@ -415,6 +433,7 @@ fn write_page(
                 continue;
             }
             Op::EndGroup { .. } => {
+                open_groups = open_groups.saturating_sub(1);
                 put(out, "  </g>\n")?;
                 continue;
             }
@@ -458,6 +477,9 @@ fn write_page(
         }
         write_drawing(scene, op, mode, out)?;
     }
+    for _ in 0..open_groups {
+        put(out, "  </g>\n")?;
+    }
     put(out, "</svg>\n")
 }
 /// The `@font-face` rule for one font: the subset, as a data URI.
@@ -474,7 +496,7 @@ fn write_face(
     let Some(program) = fonts.get(&font.name) else {
         return Ok(());
     };
-    let chars = characters(ops, id, font, fonts)?;
+    let chars = characters(ops, id, font, fonts, scene.code_space(id))?;
     if chars.is_empty() {
         return Ok(());
     }
@@ -539,6 +561,53 @@ fn write_defs(
     put(out, "  </defs>\n")
 }
 
+/// A `<image>` for a bitmap the program placed.
+///
+/// The op carries the image's top-left corner and its two edges, so a figure
+/// that turns the picture needs no separate transform: the matrix maps the
+/// unit square onto those edges, and `preserveAspectRatio` keeps a reader
+/// from fitting the bitmap to a box of its own choosing.
+fn write_image(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
+    let Op::Image {
+        origin,
+        u,
+        v,
+        data,
+        mime,
+        interpolate,
+        ..
+    } = op
+    else {
+        unreachable!("write_image is only called with an image");
+    };
+    let payload = base64(data);
+    // PostScript's `image` samples the nearest source pixel unless the
+    // program asks for `/Interpolate true`, and dvips never asks: pgf's
+    // `interpolate` key goes into a `pdfmark` the printed page ignores.
+    // A smoothing resampler here would disagree with the page on every
+    // high-frequency pixel -- `base-images/005` scales a 342x387 bitmap
+    // up by a fifth, and the difference is the gate's whole margin.
+    // A shading's samples stand for a continuous colour, and the reference
+    // draws the function smoothly between them; a `psfile=` is a bitmap the
+    // printed page does not smooth.
+    let rendering = if *interpolate {
+        "image-rendering=\"auto\""
+    } else {
+        "image-rendering=\"optimizeSpeed\""
+    };
+    let line = format!(
+        "  <image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" \
+         {rendering} \
+         transform=\"matrix({} {} {} {} {} {})\" xlink:href=\"data:{mime};base64,{payload}\"/>\n",
+        bp(u.x),
+        bp(u.y),
+        bp(v.x),
+        bp(v.y),
+        bp(origin.x),
+        bp(origin.y),
+    );
+    put(out, &line)
+}
 /// A `<rect>` for a rule; a `<text>` for a run.
 fn write_text_op(
     scene: &Scene,
@@ -583,17 +652,36 @@ fn write_text_op(
             y,
             font,
             glyphs,
+            text,
             matrix,
             ..
         } => {
-            let mut text = String::with_capacity(glyphs.len());
             let known = scene.font(*font);
-            for glyph in glyphs {
-                let ch = char_for_font(fonts, known, glyph.code).ok_or(Error::NoUnicode {
-                    font: *font,
-                    code: glyph.code,
-                })?;
-                push_escaped(&mut text, ch);
+            let mut written = String::with_capacity(glyphs.len());
+            if let Some(chars) = text {
+                // A shaped run carries the string the author set: the
+                // browser shapes it with the same font's own GSUB, which is
+                // the only way `fi` can be written as two characters again.
+                for &code in chars {
+                    let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                    push_escaped(&mut written, ch);
+                }
+            } else {
+                // Text mode writes characters, and a glyph id is not one.
+                // Outlines mode is the honest answer for an unshaped glyph id.
+                if scene.code_space(*font) == CodeSpace::GlyphId {
+                    return Err(Error::NoUnicode {
+                        font: *font,
+                        code: glyphs.first().map_or(0, |glyph| glyph.code),
+                    });
+                }
+                for glyph in glyphs {
+                    let ch = char_for_font(fonts, known, glyph.code).ok_or(Error::NoUnicode {
+                        font: *font,
+                        code: glyph.code,
+                    })?;
+                    push_escaped(&mut written, ch);
+                }
             }
             let name = known.map(|f| escape(&String::from_utf8_lossy(&f.name)));
             let size = known.map_or(0, |f| f.size);
@@ -602,7 +690,7 @@ fn write_text_op(
                 put(out, &turned)?;
             }
             let line = format!(
-                "  <text x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\">{text}</text>\n",
+                "  <text x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\">{written}</text>\n",
                 bp(*x),
                 bp(*y),
                 name.unwrap_or_default(),
@@ -615,6 +703,10 @@ fn write_text_op(
             Ok(())
         }
         Op::Path { .. } => write_path(op, out),
+        // Text mode is for what a reader can select and search; a bitmap is
+        // not text, and this mode does not declare the namespace an `<image>`
+        // would need.
+        Op::Image { .. } => Ok(()),
         // Handled by `write_document`, which owns the group nesting.
         Op::Clip { .. }
         | Op::Unclip { .. }
@@ -679,10 +771,12 @@ fn write_outline_op(
                 }
                 // The order matters to `tools/svg-dvi.py`, which reads the
                 // position from the first three attributes.
+                // A shaper's offset is in font space: rightwards and
+                // upwards, against the page's rightwards and downwards.
                 let line = format!(
                     "  <use x=\"{}\" y=\"{}\" xlink:href=\"#{}\"{ink}{alpha}/>\n",
-                    bp(at),
-                    bp(*y),
+                    bp(at.saturating_add(glyph.x_offset)),
+                    bp(y.saturating_sub(glyph.y_offset)),
                     glyph_id(*font, glyph.code),
                 );
                 put(out, &line)?;
@@ -694,6 +788,7 @@ fn write_outline_op(
             Ok(())
         }
         Op::Rect { .. } | Op::Path { .. } => write_text_op(scene, op, None, out),
+        Op::Image { .. } => write_image(op, out),
         // Handled by `write_document`, which owns the group nesting.
         Op::Clip { .. }
         | Op::Unclip { .. }
@@ -777,14 +872,61 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 put(out, &pattern)?;
                 return put(
                     out,
-                    &format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}{masked}/>\n"),
+                    &format!(
+                        "  <path d=\"{data}\" fill=\"url(#{id})\"{rule}{fill_alpha}{masked}/>\n"
+                    ),
                 );
             }
             if let Some(shading) = shading {
                 let id = gradient_id();
                 let paint = gradient(&id, shading);
                 put(out, &paint)?;
-                format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}{masked}/>\n")
+                // A radial shading is painted over its outer circle and
+                // nowhere else: pgf asks for `/Extend [true false]`, so the
+                // format leaves the corners outside that circle unpainted
+                // while SVG's gradient pads them with the last stop.  The
+                // clip is the circle, written as a path because a `<circle>`
+                // in a clip is not something every reader agrees on and the
+                // vector gate counts `<rect>` against a rule.
+                if let prelum_scene::Shading::Radial { to, to_radius, affine, .. } = shading {
+                    let (cy, r) = (bp(to.y), bp(*to_radius));
+                    let (x0, x1) = (bp(to.x - *to_radius), bp(to.x + *to_radius));
+                    // The circle is in shading space when the frame is an
+                    // affine, so the clip takes the same frame the gradient
+                    // does.
+                    let (open, close) = match affine {
+                        Some(m) => (
+                            format!(
+                                "  <clipPath id=\"{id}-clip\"><g transform=\"matrix({} {} {} {} {} {})\">",
+                                number(m[0]),
+                                number(m[1]),
+                                number(m[2]),
+                                number(m[3]),
+                                number(m[4]),
+                                number(m[5])
+                            ),
+                            "</g></clipPath>\n",
+                        ),
+                        None => (
+                            format!("  <clipPath id=\"{id}-clip\">"),
+                            "</clipPath>\n",
+                        ),
+                    };
+                    put(
+                        out,
+                        &format!(
+                            "{open}<path d=\"M{x0} {cy}A{r} {r} 0 1 0 {x1} {cy}A{r} {r} 0 1 0 {x0} {cy}Z\"/>{close}\
+                             <g clip-path=\"url(#{id}-clip)\">\n"
+                        ),
+                    )?;
+                    return put(
+                        out,
+                        &format!(
+                            "  <path d=\"{data}\" fill=\"url(#{id})\"{rule}{fill_alpha}{masked}/>\n  </g>\n"
+                        ),
+                    );
+                }
+                format!("  <path d=\"{data}\" fill=\"url(#{id})\"{rule}{fill_alpha}{masked}/>\n")
             } else {
                 format!("  <path d=\"{data}\" fill=\"{hex}\"{rule}{fill_alpha}{blended}{masked}/>\n")
             }
@@ -912,6 +1054,23 @@ fn tiling_element(id: &str, tiling: &prelum_scene::Tiling) -> String {
     for shape in &tiling.tile {
         out.push_str(&tile_path(shape));
     }
+    if tiling.pdf_space {
+        // A PDF pattern's `/BBox` may be larger than its step, so a cell's
+        // paint spills into its neighbours and is composited twice there.
+        // The neighbouring cells' copies are what put that paint in this
+        // one; without them the overlapping strokes lose their second
+        // coverage and the seams come out lighter than the reference.
+        const SP_PER_BP: f64 = 65_536.0 * 7227.0 / 7200.0;
+        let xstep = f64::from(tiling.xstep) / SP_PER_BP;
+        let ystep = f64::from(tiling.ystep) / SP_PER_BP;
+        for (dx, dy) in [(0.0, -ystep), (-xstep, 0.0), (-xstep, -ystep)] {
+            out.push_str(&format!("  <g transform=\"translate({dx} {dy})\">\n"));
+            for shape in &tiling.tile {
+                out.push_str(&tile_path(shape));
+            }
+            out.push_str("  </g>\n");
+        }
+    }
     out.push_str("  </g>\n  </pattern>\n");
     out
 }
@@ -980,11 +1139,27 @@ fn gradient(id: &str, shading: &prelum_scene::Shading) -> String {
             from_radius,
             to,
             to_radius,
+            affine,
             stops: at,
         } => {
+            // A frame that is not a similarity makes the circles ellipses,
+            // and SVG has one radius only: the gradient is then written in
+            // the shading's own space and `gradientTransform` is what puts
+            // it on the page, which is what the format does.
+            let placed = affine.map_or(String::new(), |m| {
+                format!(
+                    " gradientTransform=\"matrix({} {} {} {} {} {})\"",
+                    number(m[0]),
+                    number(m[1]),
+                    number(m[2]),
+                    number(m[3]),
+                    number(m[4]),
+                    number(m[5])
+                )
+            });
             out.push_str(&format!(
                 "  <radialGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" \
-                 cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\">\n",
+                 cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\"{placed}>\n",
                 bp(to.x),
                 bp(to.y),
                 bp(*to_radius),
