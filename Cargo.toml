@@ -1,11 +1,11 @@
 [package]
 name = "prelum-svg"
 description = "L3: the SVG writer. A scene in, SVG bytes out."
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/prelum-svg"
+rust-version = "1.80"
 
 [features]
 # Write path data the way dvisvgm writes it -- `H`/`V` for a one-axis
@@ -16,14 +16,17 @@ rust-version.workspace = true
 dvisvgm-paths = []
 
 [dependencies]
-prelum-box = { path = "../prelum-box" }
-prelum-scene = { path = "../prelum-scene" }
-prelum-type1 = { path = "../prelum-type1" }
-prelum-woff2 = { path = "../prelum-woff2" }
+prelum-box = { git = "https://github.com/typographia/prelum-box.git", rev = "28a0696cbe95718eff11b3fc9d4d7889a4156296"  }
+prelum-scene = { git = "https://github.com/typographia/prelum-scene.git", rev = "c9cde4960e641adb5e1a85765f27d47691deeeb1"  }
+prelum-type1 = { git = "https://github.com/typographia/prelum-type1.git", rev = "27f21b3dd644353069df840a6a47c630c92e1aa6"  }
+prelum-woff2 = { git = "https://github.com/typographia/prelum-woff2.git", rev = "c371b330f36efb30635761fc62723a84e2e86e63"  }
 
 [dev-dependencies]
-prelum-input = { path = "../prelum-input" }
-prelum-expand = { path = "../prelum-expand" }
+prelum-input = { git = "https://github.com/typographia/prelum-input.git", rev = "7ec3607a8be262d1ee294f48692b84c47cfed623"  }
+prelum-expand = { git = "https://github.com/typographia/prelum-expand.git", rev = "680e85c8f003364becd9fe9581dbf051760b5a9c"  }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
