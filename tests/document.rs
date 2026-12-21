@@ -47,6 +47,7 @@ fn fonts(it: &Interpreter) -> Vec<Font> {
             Font {
                 name: font.name.clone(),
                 size: font.size,
+                shift: 0,
             }
         })
         .collect()

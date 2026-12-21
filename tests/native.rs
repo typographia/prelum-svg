@@ -69,6 +69,7 @@ fn fonts(it: &Interpreter) -> (Vec<Font>, Vec<CodeSpace>) {
         fonts.push(Font {
             name: font.name.clone(),
             size: font.size,
+            shift: 0,
         });
         spaces.push(match font.metrics.as_ref().and_then(|m| m.open_type()) {
             Some(_) => CodeSpace::GlyphId,

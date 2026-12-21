@@ -12,6 +12,7 @@ fn font(name: &[u8], size: i32) -> Font {
     Font {
         name: name.to_vec().into_boxed_slice(),
         size,
+        shift: 0,
     }
 }
 
