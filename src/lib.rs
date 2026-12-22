@@ -11,8 +11,11 @@
 //! * [`write`] writes `<text>` elements and nothing else.  The page is
 //!   selectable and accessible, and renders in whatever the viewer has.
 //! * [`write_embedded`] writes the same text and adds a WOFF2 subset of each
-//!   font in a data URI, so the page renders in the font it was set in
-//!   wherever it is opened.
+//!   Type 1 font in a data URI, so the page renders in the font it was set in
+//!   wherever it is opened.  [`write_embedded_fonts`] does the same for a
+//!   caller whose programs may also be OpenType, embedding an OpenType font
+//!   whole as `format("opentype")` and falling back to outlines for runs
+//!   that cannot be written as characters.
 //! * [`write_outlines`] turns each glyph into a path in `<defs>` and places it
 //!   with `<use>`: no font at all, which is what a print workflow wants, and
 //!   what a font that may not be embedded falls back to.
@@ -58,6 +61,45 @@ impl Embeddable for Library {
             None => false,
         }
     }
+}
+
+/// One embedded font face: the program bytes and the CSS data-URI type.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Face {
+    /// The MIME type of [`data`](Face::data), such as `font/woff2`.
+    pub mime: &'static str,
+    /// The CSS `format(...)` keyword, such as `woff2` or `opentype`.
+    pub format: &'static str,
+    /// The font program bytes.
+    pub data: Vec<u8>,
+}
+
+/// The font programs an embedded SVG may use.
+///
+/// [`Glyphs`] still draws the glyphs that fall back to outlines: a restricted
+/// font, a missing program, or a run whose codes cannot be written as text.
+pub trait FontPrograms: Glyphs {
+    /// The program bytes for `font`, if it has one.
+    fn program(&self, font: &Font) -> Option<&[u8]>;
+
+    /// Whether the program may be embedded.  The default reads `OS/2.fsType`
+    /// through the same check [`write_embedded`] uses for Type 1 fonts.
+    fn allows(&self, font: &Font) -> bool {
+        self.program(font).is_some_and(prelum_woff2::allows)
+    }
+
+    /// The character a glyph code stands for when the run is written as text.
+    fn character(&self, font: &Font, code: u32) -> Option<char>;
+
+    /// The face for the codes a page sets, or `None` when the font has no
+    /// program to embed.
+    fn face(
+        &self,
+        font: &Font,
+        id: FontId,
+        space: CodeSpace,
+        codes: &[u32],
+    ) -> Result<Option<Face>, Error>;
 }
 
 /// Something the writer did that the caller may want to report.
@@ -129,7 +171,7 @@ enum Mode<'a> {
     /// `<text>` for the fonts that may be embedded, outlines for the rest.
     Embedded {
         /// The programs to embed.
-        fonts: &'a Library,
+        fonts: &'a dyn FontPrograms,
         /// The fonts written as text; the others are drawn.
         embedded: &'a [FontId],
     },
@@ -193,7 +235,32 @@ pub fn write_embedded_with(
     embed: &dyn Embeddable,
     out: &mut dyn Write,
 ) -> Result<Vec<Warning>, Error> {
-    let (embedded, warnings) = plan(scene, fonts, embed);
+    let sources = Policy { fonts, embed };
+    let (embedded, warnings) = plan(scene, &sources);
+    let mode = Mode::Embedded {
+        fonts: &sources,
+        embedded: &embedded,
+    };
+    write_document(scene, &mode, out)?;
+    Ok(warnings)
+}
+
+/// Write a scene as text with every allowed font embedded from `fonts`.
+///
+/// The programs may be Type 1 or OpenType: the caller's [`FontPrograms`]
+/// supplies the face bytes, and restricted or unwriteable runs fall back to
+/// outlines through the same [`Glyphs`] source.
+///
+/// # Errors
+///
+/// Fails when the scene is unterminated, when a glyph has no character,
+/// when a font program cannot be embedded, or when the sink fails.
+pub fn write_embedded_fonts(
+    scene: &Scene,
+    fonts: &dyn FontPrograms,
+    out: &mut dyn Write,
+) -> Result<Vec<Warning>, Error> {
+    let (embedded, warnings) = plan(scene, fonts);
     let mode = Mode::Embedded {
         fonts,
         embedded: &embedded,
@@ -202,8 +269,44 @@ pub fn write_embedded_with(
     Ok(warnings)
 }
 
+/// The old [`Library`] API, expressed as a [`FontPrograms`] source.
+struct Policy<'a> {
+    fonts: &'a Library,
+    embed: &'a dyn Embeddable,
+}
+
+impl Glyphs for Policy<'_> {
+    fn outline(&self, font: &Font, code: u32) -> Option<Path> {
+        <Library as Glyphs>::outline(self.fonts, font, code)
+    }
+}
+
+impl FontPrograms for Policy<'_> {
+    fn program(&self, font: &Font) -> Option<&[u8]> {
+        Library::program(self.fonts, &font.name)
+    }
+
+    fn allows(&self, font: &Font) -> bool {
+        self.embed.allows(font)
+    }
+
+    fn character(&self, font: &Font, code: u32) -> Option<char> {
+        <Library as FontPrograms>::character(self.fonts, font, code)
+    }
+
+    fn face(
+        &self,
+        font: &Font,
+        id: FontId,
+        space: CodeSpace,
+        codes: &[u32],
+    ) -> Result<Option<Face>, Error> {
+        <Library as FontPrograms>::face(self.fonts, font, id, space, codes)
+    }
+}
+
 /// The fonts written as text, and what to warn about.
-fn plan(scene: &Scene, fonts: &Library, embed: &dyn Embeddable) -> (Vec<FontId>, Vec<Warning>) {
+fn plan(scene: &Scene, fonts: &dyn FontPrograms) -> (Vec<FontId>, Vec<Warning>) {
     let mut used = BTreeSet::new();
     for op in scene.ops() {
         if let Op::Text { font, glyphs, .. } = op {
@@ -219,10 +322,10 @@ fn plan(scene: &Scene, fonts: &Library, embed: &dyn Embeddable) -> (Vec<FontId>,
         if !used.contains(&id) {
             continue;
         }
-        if fonts.get(&font.name).is_none() {
+        if fonts.program(font).is_none() {
             continue;
         }
-        if embed.allows(font) {
+        if fonts.allows(font) {
             embedded.push(id);
         } else {
             warnings.push(Warning::RestrictedFont {
@@ -231,6 +334,60 @@ fn plan(scene: &Scene, fonts: &Library, embed: &dyn Embeddable) -> (Vec<FontId>,
         }
     }
     (embedded, warnings)
+}
+
+impl FontPrograms for Library {
+    fn program(&self, font: &Font) -> Option<&[u8]> {
+        Library::program(self, &font.name)
+    }
+
+    fn character(&self, font: &Font, code: u32) -> Option<char> {
+        char_for_program(Library::get(self, &font.name), code)
+    }
+
+    fn face(
+        &self,
+        font: &Font,
+        id: FontId,
+        space: CodeSpace,
+        codes: &[u32],
+    ) -> Result<Option<Face>, Error> {
+        let Some(program) = Library::get(self, &font.name) else {
+            return Ok(None);
+        };
+        woff2_face(program, &font.name, id, space, codes)
+    }
+}
+
+/// The WOFF2 subset face for one Type 1 program and the codes a page sets.
+///
+/// This is the embedding rule [`write_embedded`] applies to a Type 1 program;
+/// a caller that also embeds OpenType programs can reuse it for the Type 1
+/// entries of its own [`FontPrograms`] source.
+///
+/// # Errors
+///
+/// Fails when a code has no character or when the subset cannot be built.
+pub fn woff2_face(
+    program: &Type1,
+    name: &[u8],
+    id: FontId,
+    space: CodeSpace,
+    codes: &[u32],
+) -> Result<Option<Face>, Error> {
+    if codes.is_empty() {
+        return Ok(None);
+    }
+    let chars = characters(codes, id, program, space)?;
+    if chars.is_empty() {
+        return Ok(None);
+    }
+    let subset = prelum_woff2::subset(program, name, &chars).map_err(Error::Embed)?;
+    Ok(Some(Face {
+        mime: "font/woff2",
+        format: "woff2",
+        data: subset,
+    }))
 }
 
 /// The characters a font is set in on this page, in order.
@@ -376,8 +533,46 @@ fn write_drawing(
             Op::Text { font, .. } if embedded.binary_search(font).is_err() => {
                 write_outline_op(scene, op, state, out)
             }
+            Op::Text { .. } if !can_write_text(scene, op, *fonts) => {
+                write_outline_op(scene, op, state, out)
+            }
             _ => write_text_op(scene, op, Some(*fonts), state, out),
         },
+    }
+}
+
+/// Whether one text op can be written as characters through `fonts`.
+///
+/// A shaped run carries the string the author set, so it is always writable.
+/// An unshaped run asks the provider for each glyph's character; when any is
+/// missing the whole run is drawn as outlines instead.
+fn can_write_text(scene: &Scene, op: &Op, fonts: &dyn FontPrograms) -> bool {
+    let Op::Text {
+        font,
+        glyphs,
+        text,
+        ..
+    } = op
+    else {
+        return false;
+    };
+    if text.is_some() {
+        return true;
+    }
+    let Some(known) = scene.font(*font) else {
+        return false;
+    };
+    glyphs
+        .iter()
+        .all(|glyph| fonts.character(known, glyph.code).is_some())
+}
+
+/// A [`Glyphs`] view over a [`FontPrograms`] source for the outline pass.
+struct AsGlyphs<'a>(&'a dyn FontPrograms);
+
+impl Glyphs for AsGlyphs<'_> {
+    fn outline(&self, font: &Font, code: u32) -> Option<Path> {
+        self.0.outline(font, code)
     }
 }
 
@@ -408,11 +603,18 @@ fn write_page(
         Mode::Text => {}
         Mode::Outlines { glyphs } => {
             let flat = all_ops(ops);
-            write_defs(scene, &flat, *glyphs, &[], None, state, out)?;
+            write_defs(scene, &flat, *glyphs, None, state, out)?;
         }
         Mode::Embedded { fonts, embedded } => {
             let flat = all_ops(ops);
-            write_defs(scene, &flat, *fonts, embedded, Some(*fonts), state, out)?;
+            write_defs(
+                scene,
+                &flat,
+                &AsGlyphs(*fonts),
+                Some((*fonts, embedded)),
+                state,
+                out,
+            )?;
         }
     }
     let mut clips = 0u32;
@@ -524,12 +726,12 @@ fn write_page(
     }
     put(out, "</svg>\n")
 }
-/// The `@font-face` rule for one font: the subset, as a data URI.
+/// The `@font-face` rule for one font: the face bytes, as a data URI.
 fn write_face(
     scene: &Scene,
     codes: &[u32],
     id: FontId,
-    fonts: &Library,
+    fonts: &dyn FontPrograms,
     state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
@@ -546,21 +748,23 @@ fn write_face(
     if let Some(line) = state.faces.get(&key) {
         return put(out, line);
     }
-    let Some(program) = fonts.get(&font.name) else {
+    let Some(face) = fonts.face(font, id, scene.code_space(id), codes)? else {
         return Ok(());
     };
-    let chars = characters(codes, id, program, scene.code_space(id))?;
-    if chars.is_empty() {
+    if face.data.is_empty() {
         return Ok(());
     }
-    let subset = prelum_woff2::subset(program, &font.name, &chars).map_err(Error::Embed)?;
     let family = state.family(id);
-    let mut line = String::with_capacity(128 + family.len() + subset.len().div_ceil(3) * 4);
+    let mut line = String::with_capacity(128 + family.len() + face.data.len().div_ceil(3) * 4);
     line.push_str("    <style type=\"text/css\"><![CDATA[@font-face{font-family:\"");
     push_escaped_attribute(&mut line, family);
-    line.push_str("\";src:url(data:font/woff2;base64,");
-    push_base64(&mut line, &subset);
-    line.push_str(") format(\"woff2\")}]]></style>\n");
+    line.push_str("\";src:url(data:");
+    line.push_str(face.mime);
+    line.push_str(";base64,");
+    push_base64(&mut line, &face.data);
+    line.push_str(") format(\"");
+    line.push_str(face.format);
+    line.push_str("\")}]]></style>\n");
     put(out, &line)?;
     state.faces.insert(key, line);
     Ok(())
@@ -568,19 +772,20 @@ fn write_face(
 
 /// The glyphs this page draws, each defined once.
 ///
-/// `text` names the fonts written as characters: their glyphs are not defined,
-/// because the browser draws them from the font that `embed` carries.
+/// `embedded` names the fonts written as characters through `fonts`, and the
+/// codes used by each: their glyphs are not defined, because the browser
+/// draws them from the face that `fonts` carries.  A run whose codes cannot
+/// be written as text still gets paths, even in an embedded font.
 fn write_defs(
     scene: &Scene,
     ops: &[&Op],
     glyphs: &dyn Glyphs,
-    text: &[FontId],
-    embed: Option<&Library>,
+    embedded: Option<(&dyn FontPrograms, &[FontId])>,
     state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     put(out, "  <defs>\n")?;
-    if let Some(fonts) = embed {
+    if let Some((fonts, text)) = embedded {
         if !text.is_empty() {
             let mut by_font: BTreeMap<FontId, Vec<u32>> = BTreeMap::new();
             for op in ops {
@@ -612,8 +817,10 @@ fn write_defs(
         else {
             continue;
         };
-        if text.binary_search(font).is_ok() {
-            continue;
+        if let Some((fonts, text)) = embedded {
+            if text.binary_search(font).is_ok() && can_write_text(scene, op, fonts) {
+                continue;
+            }
         }
         let Some(known) = scene.font(*font) else {
             continue;
@@ -695,7 +902,7 @@ fn write_image(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
 fn write_text_op(
     scene: &Scene,
     op: &Op,
-    fonts: Option<&Library>,
+    fonts: Option<&dyn FontPrograms>,
     state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
@@ -756,19 +963,21 @@ fn write_text_op(
                 }
             } else {
                 // Text mode writes characters, and a glyph id is not one.
-                // Outlines mode is the honest answer for an unshaped glyph id.
-                if scene.code_space(*font) == CodeSpace::GlyphId {
+                // Outlines mode is the honest answer for an unshaped glyph id;
+                // an embedded writer with the font's character map may write
+                // it, and otherwise it falls back to outlines before here.
+                if fonts.is_none() && scene.code_space(*font) == CodeSpace::GlyphId {
                     return Err(Error::NoUnicode {
                         font: *font,
                         code: glyphs.first().map_or(0, |glyph| glyph.code),
                     });
                 }
-                let program = match (fonts, known) {
-                    (Some(fonts), Some(font)) => fonts.get(&font.name),
-                    _ => None,
-                };
                 for glyph in glyphs {
-                    let ch = char_for_program(program, glyph.code).ok_or(Error::NoUnicode {
+                    let ch = match (fonts, known) {
+                        (Some(fonts), Some(font)) => fonts.character(font, glyph.code),
+                        _ => char_for_program(None, glyph.code),
+                    }
+                    .ok_or(Error::NoUnicode {
                         font: *font,
                         code: glyph.code,
                     })?;
