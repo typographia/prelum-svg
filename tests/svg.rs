@@ -1,5 +1,6 @@
 //! The SVG writer: a scene in, bytes out.
 
+use std::sync::Arc;
 use prelum_box::print_scaled;
 use prelum_scene::{Colour, Font, FontId, Op, PlacedGlyph, Scene, SourceSpan};
 use prelum_svg::{char_for, write, write_outlines, Error, Glyphs};
@@ -60,7 +61,7 @@ fn text(x: i32, y: i32, codes: &[u32], advance: i32) -> Op {
 fn turned(x: i32, y: i32, matrix: [f64; 6]) -> Op {
     let mut op = text(x, y, &[u32::from(b'A')], PT);
     if let Op::Text { matrix: at, .. } = &mut op {
-        *at = Some(matrix);
+        *at = Some(Box::new(matrix));
     }
     op
 }
@@ -142,7 +143,7 @@ fn a_tiled_fill_refers_to_a_pattern() {
             miter: 10.0,
             opacity: 1.0,
             shading: None,
-            tiling: Some(prelum_scene::Tiling {
+            tiling: Some(Box::new(prelum_scene::Tiling {
                 bbox: [
                     prelum_scene::Point { x: 0, y: 0 },
                     prelum_scene::Point { x: PT, y: PT },
@@ -164,7 +165,7 @@ fn a_tiled_fill_refers_to_a_pattern() {
                     miter: 10.0,
                     opacity: 1.0,
                 }],
-            }),
+            })),
             blend: None,
             mask: None,
             span: SourceSpan::SYNTHETIC,
@@ -175,6 +176,86 @@ fn a_tiled_fill_refers_to_a_pattern() {
     let svg = render(&s);
     assert!(svg.contains("<pattern id=\"tile"), "{svg}");
     assert!(svg.contains("fill=\"url(#tile"), "{svg}");
+}
+
+#[test]
+fn generated_ids_start_over_for_each_document() {
+    let shaded = Op::Path {
+        start: prelum_scene::Point { x: 0, y: 0 },
+        segments: vec![
+            prelum_scene::Segment::Line(prelum_scene::Point { x: 10 * PT, y: 0 }),
+            prelum_scene::Segment::Line(prelum_scene::Point {
+                x: 10 * PT,
+                y: 10 * PT,
+            }),
+            prelum_scene::Segment::Close,
+        ],
+        paint: prelum_scene::Paint::Fill,
+        colour: Colour::Gray(0),
+        width: 0,
+        dash: Vec::new(),
+        join: 0,
+        cap: 0,
+        miter: 10.0,
+        opacity: 1.0,
+        shading: Some(Box::new(prelum_scene::Shading::Linear {
+            from: prelum_scene::Point { x: 0, y: 0 },
+            to: prelum_scene::Point { x: 10 * PT, y: 0 },
+            stops: vec![(0.0, Colour::Gray(0)), (1.0, Colour::Gray(255))],
+        })),
+        tiling: None,
+        blend: None,
+        mask: None,
+        span: SourceSpan::SYNTHETIC,
+    };
+    let tiled = Op::Path {
+        start: prelum_scene::Point { x: 0, y: 0 },
+        segments: vec![
+            prelum_scene::Segment::Line(prelum_scene::Point { x: 10 * PT, y: 0 }),
+            prelum_scene::Segment::Close,
+        ],
+        paint: prelum_scene::Paint::Fill,
+        colour: Colour::Gray(0),
+        width: 0,
+        dash: Vec::new(),
+        join: 0,
+        cap: 0,
+        miter: 10.0,
+        opacity: 1.0,
+        shading: None,
+        tiling: Some(Box::new(prelum_scene::Tiling {
+            bbox: [
+                prelum_scene::Point { x: 0, y: 0 },
+                prelum_scene::Point { x: PT, y: PT },
+            ],
+            matrix: [1.0, 0.0, 0.0, -1.0, 0.0, PT as f64],
+            xstep: PT,
+            ystep: PT,
+            pdf_space: false,
+            tile: vec![prelum_scene::TileShape {
+                start: prelum_scene::Point { x: 0, y: 0 },
+                segments: vec![prelum_scene::Segment::Line(prelum_scene::Point {
+                    x: PT,
+                    y: 0,
+                })],
+                paint: prelum_scene::Paint::Stroke,
+                colour: Colour::Gray(0),
+                width: 0,
+                join: 0,
+                miter: 10.0,
+                opacity: 1.0,
+            }],
+        })),
+        blend: None,
+        mask: None,
+        span: SourceSpan::SYNTHETIC,
+    };
+    let s = scene(vec![], vec![shaded, tiled], 10 * PT, 10 * PT);
+    let first = render(&s);
+    let second = render(&s);
+    assert_eq!(first, second, "writer ids are per document, not process");
+    assert!(first.contains("id=\"shade1\""), "{first}");
+    assert!(first.contains("id=\"tile1\""), "{first}");
 }
 
 #[test]
@@ -213,7 +294,7 @@ fn a_pdf_tile_is_repeated_into_its_neighbours() {
                 miter: 10.0,
                 opacity: 1.0,
                 shading: None,
-                tiling: Some(prelum_scene::Tiling {
+                tiling: Some(Box::new(prelum_scene::Tiling {
                     bbox: [
                         prelum_scene::Point { x: 0, y: 0 },
                         prelum_scene::Point { x: PT, y: PT },
@@ -223,7 +304,7 @@ fn a_pdf_tile_is_repeated_into_its_neighbours() {
                     ystep: PT,
                     pdf_space,
                     tile: vec![tile],
-                }),
+                })),
                 blend: None,
                 mask: None,
                 span: SourceSpan::SYNTHETIC,
@@ -525,4 +606,27 @@ fn rule_success_a_transparency_group_is_one_g_element() {
     let svg = render(&s);
     assert!(svg.contains("<g opacity=\"0.5000\""), "{svg}");
     assert_eq!(svg.matches("</g>").count(), 1, "{svg}");
+}
+
+#[test]
+fn text_mode_keeps_an_image_and_its_xlink_namespace() {
+    let data: Arc<[u8]> = Arc::from(vec![137u8, 80, 78, 71]);
+    let s = scene(
+        vec![],
+        vec![Op::Image {
+            origin: prelum_scene::Point { x: 0, y: 0 },
+            u: prelum_scene::Point { x: 10 * PT, y: 0 },
+            v: prelum_scene::Point { x: 0, y: 10 * PT },
+            data,
+            mime: "image/png",
+            interpolate: false,
+            span: SourceSpan::SYNTHETIC,
+        }],
+        10 * PT,
+        10 * PT,
+    );
+    let svg = render(&s);
+    assert!(svg.contains(r#"xmlns:xlink="http://www.w3.org/1999/xlink""#), "{svg}");
+    assert!(svg.contains("<image "), "{svg}");
+    assert!(svg.contains("data:image/png;base64,"), "{svg}");
 }

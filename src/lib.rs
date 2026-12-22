@@ -18,9 +18,10 @@
 //!   what a font that may not be embedded falls back to.
 
 use core::fmt::{self, Write};
+use std::collections::{BTreeMap, BTreeSet};
 
 use prelum_scene::{CodeSpace, Font, FontId, Op, PageSize, Paint, Scene, Segment as PathSegment};
-use prelum_type1::{Library, Path, Segment};
+use prelum_type1::{Library, Path, Segment, Type1};
 
 /// The outlines a scene's glyphs need.
 ///
@@ -203,11 +204,19 @@ pub fn write_embedded_with(
 
 /// The fonts written as text, and what to warn about.
 fn plan(scene: &Scene, fonts: &Library, embed: &dyn Embeddable) -> (Vec<FontId>, Vec<Warning>) {
+    let mut used = BTreeSet::new();
+    for op in scene.ops() {
+        if let Op::Text { font, glyphs, .. } = op {
+            if !glyphs.is_empty() {
+                used.insert(*font);
+            }
+        }
+    }
     let mut embedded = Vec::new();
     let mut warnings = Vec::new();
     for (index, font) in scene.fonts().iter().enumerate() {
         let id = FontId(index as u16);
-        if codes(scene.ops(), id).is_empty() {
+        if !used.contains(&id) {
             continue;
         }
         if fonts.get(&font.name).is_none() {
@@ -246,80 +255,104 @@ fn all_ops(ops: &[Op]) -> Vec<&Op> {
 }
 
 fn characters(
-    ops: &[&Op],
+    codes: &[u32],
     id: FontId,
-    font: &Font,
-    fonts: &Library,
+    program: &Type1,
     space: CodeSpace,
 ) -> Result<Vec<prelum_woff2::Char>, Error> {
-    let mut chars = Vec::new();
-    for op in ops {
-        let Op::Text {
-            font: set_in,
-            glyphs,
-            ..
-        } = *op
-        else {
-            continue;
-        };
-        if *set_in != id {
-            continue;
+    let mut chars = Vec::with_capacity(codes.len());
+    for &code in codes {
+        // A glyph id has no character to write; the shaped string is
+        // phase 2 (docs/12 7.1).
+        if space == CodeSpace::GlyphId {
+            return Err(Error::NoUnicode { font: id, code });
         }
-        for glyph in glyphs {
-            // A glyph id has no character to write; the shaped string is
-            // phase 2 (docs/12 7.1).
-            if space == CodeSpace::GlyphId {
-                return Err(Error::NoUnicode {
-                    font: id,
-                    code: glyph.code,
-                });
-            }
-            let ch =
-                char_for_font(Some(fonts), Some(font), glyph.code).ok_or(Error::NoUnicode {
-                    font: id,
-                    code: glyph.code,
-                })?;
-            chars.push(prelum_woff2::Char {
-                code: glyph.code,
-                unicode: u32::from(ch),
-            });
-        }
+        let ch = char_for_program(Some(program), code).ok_or(Error::NoUnicode {
+            font: id,
+            code,
+        })?;
+        chars.push(prelum_woff2::Char {
+            code,
+            unicode: u32::from(ch),
+        });
     }
     Ok(chars)
 }
 
 /// The character a code stands for: the font's name for it, or ASCII.
-fn char_for_font(fonts: Option<&Library>, font: Option<&Font>, code: u32) -> Option<char> {
-    if let (Some(library), Some(font)) = (fonts, font) {
-        if let Some(ch) = library.unicode(&font.name, code) {
+fn char_for_program(program: Option<&Type1>, code: u32) -> Option<char> {
+    if let Some(program) = program {
+        if let Some(ch) = program.unicode(code) {
             return Some(ch);
         }
     }
     char_for(code)
 }
 
-/// The codes a font is set in, in order, each once.
-fn codes(ops: &[Op], id: FontId) -> Vec<u32> {
-    let mut codes = Vec::new();
-    for op in ops {
-        if let Op::Text { font, glyphs, .. } = op {
-            if *font == id {
-                codes.extend(glyphs.iter().map(|glyph| glyph.code));
-            }
-        }
-    }
-    codes.sort_unstable();
-    codes.dedup();
-    codes
+fn write_document(scene: &Scene, mode: &Mode<'_>, out: &mut dyn Write) -> Result<(), Error> {
+    let mut state = WriterState::new(scene);
+    write_document_with(scene, mode, &mut state, out)
 }
 
-fn write_document(scene: &Scene, mode: &Mode<'_>, out: &mut dyn Write) -> Result<(), Error> {
+fn write_document_with(
+    scene: &Scene,
+    mode: &Mode<'_>,
+    state: &mut WriterState,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
     put(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
     for page in scene.pages() {
         let size = page.size.ok_or(Error::UnterminatedPage)?;
-        write_page(scene, size, page.ops, mode, out)?;
+        write_page(scene, size, page.ops, mode, state, out)?;
     }
     Ok(())
+}
+
+/// Per-document element ids for generated gradients and patterns.
+#[derive(Default)]
+struct GeneratedIds {
+    shade: u32,
+    tile: u32,
+}
+
+impl GeneratedIds {
+    fn gradient(&mut self) -> String {
+        self.shade += 1;
+        format!("shade{}", self.shade)
+    }
+
+    fn pattern(&mut self) -> String {
+        self.tile += 1;
+        format!("tile{}", self.tile)
+    }
+}
+
+/// Per-document writer caches: escaped font families and built WOFF2 faces.
+struct WriterState {
+    ids: GeneratedIds,
+    families: Vec<String>,
+    faces: BTreeMap<(FontId, Vec<u32>), String>,
+}
+
+impl WriterState {
+    fn new(scene: &Scene) -> Self {
+        let families = scene
+            .fonts()
+            .iter()
+            .map(|font| escape(&String::from_utf8_lossy(&font.name)))
+            .collect();
+        WriterState {
+            ids: GeneratedIds::default(),
+            families,
+            faces: BTreeMap::new(),
+        }
+    }
+
+    fn family(&self, id: FontId) -> &str {
+        self.families
+            .get(usize::from(id.0))
+            .map_or("", String::as_str)
+    }
 }
 
 /// One page: the header, the definitions, the ops, and the closing tag.
@@ -331,16 +364,19 @@ fn write_drawing(
     scene: &Scene,
     op: &Op,
     mode: &Mode<'_>,
+    state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     match mode {
-        Mode::Text => write_text_op(scene, op, None, out),
-        Mode::Outlines { glyphs } => write_outline_op(scene, op, *glyphs, out),
+        Mode::Text => write_text_op(scene, op, None, state, out),
+        Mode::Outlines { .. } => write_outline_op(scene, op, state, out),
         Mode::Embedded { fonts, embedded } => match op {
-            Op::Text { font, .. } if !embedded.contains(font) => {
-                write_outline_op(scene, op, *fonts, out)
+            // `plan` walks the scene's fonts in identifier order, so the
+            // embedded slice stays sorted and can be searched.
+            Op::Text { font, .. } if embedded.binary_search(font).is_err() => {
+                write_outline_op(scene, op, state, out)
             }
-            _ => write_text_op(scene, op, Some(*fonts), out),
+            _ => write_text_op(scene, op, Some(*fonts), state, out),
         },
     }
 }
@@ -350,11 +386,14 @@ fn write_page(
     size: PageSize,
     ops: &[Op],
     mode: &Mode<'_>,
+    state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     let width = bp(size.width);
     let height = bp(size.height);
-    let xlink = if matches!(mode, Mode::Text) {
+    let xlink = if matches!(mode, Mode::Text)
+        && !all_ops(ops).iter().any(|op| matches!(op, Op::Image { .. }))
+    {
         ""
     } else {
         " xmlns:xlink=\"http://www.w3.org/1999/xlink\""
@@ -365,12 +404,15 @@ fn write_page(
             "<svg xmlns=\"http://www.w3.org/2000/svg\"{xlink} version=\"1.1\" width=\"{width}pt\" height=\"{height}pt\" viewBox=\"0 0 {width} {height}\">\n"
         ),
     )?;
-    let flat = all_ops(ops);
     match mode {
         Mode::Text => {}
-        Mode::Outlines { glyphs } => write_defs(scene, &flat, *glyphs, &[], None, out)?,
+        Mode::Outlines { glyphs } => {
+            let flat = all_ops(ops);
+            write_defs(scene, &flat, *glyphs, &[], None, state, out)?;
+        }
         Mode::Embedded { fonts, embedded } => {
-            write_defs(scene, &flat, *fonts, embedded, Some(*fonts), out)?;
+            let flat = all_ops(ops);
+            write_defs(scene, &flat, *fonts, embedded, Some(*fonts), state, out)?;
         }
     }
     let mut clips = 0u32;
@@ -459,14 +501,14 @@ fn write_page(
                         ),
                     )?;
                     for shape in shapes {
-                        put(out, &mask_shape_path(shape))?;
+                        put(out, &mask_shape_path(shape, state))?;
                     }
                     // The box a fading was made from was drawn where the
                     // driver put it -- at the page's corner -- and the
                     // matrix is what moves it to the use site, exactly as it
                     // moves the shapes.
                     for op in boxed {
-                        write_drawing(scene, op, mode, out)?;
+                        write_drawing(scene, op, mode, state, out)?;
                     }
                     put(out, "  </g>\n")?;
                 }
@@ -475,7 +517,7 @@ fn write_page(
             }
             _ => {}
         }
-        write_drawing(scene, op, mode, out)?;
+        write_drawing(scene, op, mode, state, out)?;
     }
     for _ in 0..open_groups {
         put(out, "  </g>\n")?;
@@ -485,28 +527,43 @@ fn write_page(
 /// The `@font-face` rule for one font: the subset, as a data URI.
 fn write_face(
     scene: &Scene,
-    ops: &[&Op],
+    codes: &[u32],
     id: FontId,
     fonts: &Library,
+    state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
+    if codes.is_empty() {
+        return Ok(());
+    }
     let Some(font) = scene.font(id) else {
         return Ok(());
     };
+    let mut key_codes = codes.to_vec();
+    key_codes.sort_unstable();
+    key_codes.dedup();
+    let key = (id, key_codes);
+    if let Some(line) = state.faces.get(&key) {
+        return put(out, line);
+    }
     let Some(program) = fonts.get(&font.name) else {
         return Ok(());
     };
-    let chars = characters(ops, id, font, fonts, scene.code_space(id))?;
+    let chars = characters(codes, id, program, scene.code_space(id))?;
     if chars.is_empty() {
         return Ok(());
     }
     let subset = prelum_woff2::subset(program, &font.name, &chars).map_err(Error::Embed)?;
-    let family = escape(&String::from_utf8_lossy(&font.name));
-    let line = format!(
-        "    <style type=\"text/css\"><![CDATA[@font-face{{font-family:\"{family}\";src:url(data:font/woff2;base64,{}) format(\"woff2\")}}]]></style>\n",
-        base64(&subset)
-    );
-    put(out, &line)
+    let family = state.family(id);
+    let mut line = String::with_capacity(128 + family.len() + subset.len().div_ceil(3) * 4);
+    line.push_str("    <style type=\"text/css\"><![CDATA[@font-face{font-family:\"");
+    push_escaped_attribute(&mut line, family);
+    line.push_str("\";src:url(data:font/woff2;base64,");
+    push_base64(&mut line, &subset);
+    line.push_str(") format(\"woff2\")}]]></style>\n");
+    put(out, &line)?;
+    state.faces.insert(key, line);
+    Ok(())
 }
 
 /// The glyphs this page draws, each defined once.
@@ -519,15 +576,35 @@ fn write_defs(
     glyphs: &dyn Glyphs,
     text: &[FontId],
     embed: Option<&Library>,
+    state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     put(out, "  <defs>\n")?;
     if let Some(fonts) = embed {
-        for id in text {
-            write_face(scene, ops, *id, fonts, out)?;
+        if !text.is_empty() {
+            let mut by_font: BTreeMap<FontId, Vec<u32>> = BTreeMap::new();
+            for op in ops {
+                let Op::Text {
+                    font,
+                    glyphs: run,
+                    ..
+                } = *op
+                else {
+                    continue;
+                };
+                by_font
+                    .entry(*font)
+                    .or_default()
+                    .extend(run.iter().map(|glyph| glyph.code));
+            }
+            for id in text {
+                if let Some(codes) = by_font.get(id) {
+                    write_face(scene, codes, *id, fonts, state, out)?;
+                }
+            }
         }
     }
-    let mut defined: Vec<(FontId, u32)> = Vec::new();
+    let mut defined: BTreeSet<(FontId, u32)> = BTreeSet::new();
     for op in ops {
         let Op::Text {
             font, glyphs: run, ..
@@ -535,27 +612,29 @@ fn write_defs(
         else {
             continue;
         };
-        if text.contains(font) {
+        if text.binary_search(font).is_ok() {
             continue;
         }
         let Some(known) = scene.font(*font) else {
             continue;
         };
         for glyph in run {
-            if defined.contains(&(*font, glyph.code)) {
+            if !defined.insert((*font, glyph.code)) {
                 continue;
             }
-            defined.push((*font, glyph.code));
             let path = glyphs.outline(known, glyph.code).ok_or(Error::NoOutline {
                 font: *font,
                 code: glyph.code,
             })?;
-            let line = format!(
-                "    <path id=\"{}\" d=\"{}\"/>\n",
-                glyph_id(*font, glyph.code),
-                path_data(&path),
-            );
-            put(out, &line)?;
+            put_fmt(
+                out,
+                format_args!(
+                    "    <path id=\"g{}-{}\" d=\"{}\"/>\n",
+                    font.0,
+                    glyph.code,
+                    path_data(&path),
+                ),
+            )?;
         }
     }
     put(out, "  </defs>\n")
@@ -580,7 +659,6 @@ fn write_image(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
     else {
         unreachable!("write_image is only called with an image");
     };
-    let payload = base64(data);
     // PostScript's `image` samples the nearest source pixel unless the
     // program asks for `/Interpolate true`, and dvips never asks: pgf's
     // `interpolate` key goes into a `pdfmark` the printed page ignores.
@@ -595,17 +673,22 @@ fn write_image(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
     } else {
         "image-rendering=\"optimizeSpeed\""
     };
-    let line = format!(
+    let mut line = String::with_capacity(128 + data.len().div_ceil(3) * 4);
+    write!(
+        &mut line,
         "  <image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" \
          {rendering} \
-         transform=\"matrix({} {} {} {} {} {})\" xlink:href=\"data:{mime};base64,{payload}\"/>\n",
+         transform=\"matrix({} {} {} {} {} {})\" xlink:href=\"data:{mime};base64,",
         bp(u.x),
         bp(u.y),
         bp(v.x),
         bp(v.y),
         bp(origin.x),
         bp(origin.y),
-    );
+    )
+    .expect("writing to a String cannot fail");
+    push_base64(&mut line, data);
+    line.push_str("\"/>\n");
     put(out, &line)
 }
 /// A `<rect>` for a rule; a `<text>` for a run.
@@ -613,6 +696,7 @@ fn write_text_op(
     scene: &Scene,
     op: &Op,
     fonts: Option<&Library>,
+    state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     match op {
@@ -626,26 +710,30 @@ fn write_text_op(
             opacity,
             ..
         } => {
-            let alpha = if (*opacity - 1.0).abs() > 1e-9 {
-                format!(" fill-opacity=\"{opacity:.4}\"")
-            } else {
-                String::new()
-            };
-            let turn = match turn {
-                Some([a, b, c, d, e, f]) => {
-                    format!(" transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\"")
-                }
-                None => String::new(),
-            };
-            let line = format!(
-                "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"{turn}{alpha}/>\n",
-                bp(*x),
-                bp(*y),
-                bp(*width),
-                bp(*height),
-                colour.hex(),
-            );
-            put(out, &line)
+            put_fmt(
+                out,
+                format_args!(
+                    "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"",
+                    bp(*x),
+                    bp(*y),
+                    bp(*width),
+                    bp(*height),
+                    colour.hex(),
+                ),
+            )?;
+            if let Some(matrix) = turn {
+                let [a, b, c, d, e, f] = **matrix;
+                put_fmt(
+                    out,
+                    format_args!(
+                        " transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\""
+                    ),
+                )?;
+            }
+            if (*opacity - 1.0).abs() > 1e-9 {
+                put_fmt(out, format_args!(" fill-opacity=\"{opacity:.4}\""))?;
+            }
+            put(out, "/>\n")
         }
         Op::Text {
             x,
@@ -675,38 +763,43 @@ fn write_text_op(
                         code: glyphs.first().map_or(0, |glyph| glyph.code),
                     });
                 }
+                let program = match (fonts, known) {
+                    (Some(fonts), Some(font)) => fonts.get(&font.name),
+                    _ => None,
+                };
                 for glyph in glyphs {
-                    let ch = char_for_font(fonts, known, glyph.code).ok_or(Error::NoUnicode {
+                    let ch = char_for_program(program, glyph.code).ok_or(Error::NoUnicode {
                         font: *font,
                         code: glyph.code,
                     })?;
                     push_escaped(&mut written, ch);
                 }
             }
-            let name = known.map(|f| escape(&String::from_utf8_lossy(&f.name)));
+            let name = match known {
+                Some(_) => state.family(*font),
+                None => "",
+            };
             let size = known.map_or(0, |f| f.size);
-            let turned = turn(*matrix);
-            if !turned.is_empty() {
-                put(out, &turned)?;
-            }
-            let line = format!(
-                "  <text x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\">{written}</text>\n",
-                bp(*x),
-                bp(*y),
-                name.unwrap_or_default(),
-                bp(size),
-            );
-            put(out, &line)?;
-            if !turned.is_empty() {
+            let turned = open_turn(out, matrix.as_deref())?;
+            put_fmt(
+                out,
+                format_args!(
+                    "  <text x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\">{written}</text>\n",
+                    bp(*x),
+                    bp(*y),
+                    name,
+                    bp(size),
+                ),
+            )?;
+            if turned {
                 put(out, "  </g>\n")?;
             }
             Ok(())
         }
-        Op::Path { .. } => write_path(op, out),
-        // Text mode is for what a reader can select and search; a bitmap is
-        // not text, and this mode does not declare the namespace an `<image>`
-        // would need.
-        Op::Image { .. } => Ok(()),
+        Op::Path { .. } => write_path(op, state, out),
+        // A bitmap is not text, but it is still part of the page: emit the
+        // `<image>` the outlines and embedded modes already write.
+        Op::Image { .. } => write_image(op, out),
         // Handled by `write_document`, which owns the group nesting.
         Op::Clip { .. }
         | Op::Unclip { .. }
@@ -721,7 +814,7 @@ fn write_text_op(
 fn write_outline_op(
     scene: &Scene,
     op: &Op,
-    glyphs: &dyn Glyphs,
+    state: &mut WriterState,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     match op {
@@ -735,59 +828,53 @@ fn write_outline_op(
             opacity,
             ..
         } => {
-            let Some(known) = scene.font(*font) else {
+            if scene.font(*font).is_none() {
                 return Err(Error::NoOutline {
                     font: *font,
                     code: run.first().map_or(0, |g| g.code),
                 });
-            };
-            let mut at = *x;
-            let turned = turn(*matrix);
-            if !turned.is_empty() {
-                put(out, &turned)?;
             }
+            let mut at = *x;
+            let turned = open_turn(out, matrix.as_deref())?;
             // dvips draws text in whatever colour the program last set, so
             // a red node is red through the same path a red curve is.
             // Black is SVG's default fill, which is what most text is, so
             // it says nothing.
             let hex = colour.hex();
             let faded = (*opacity - 1.0).abs() > 1e-9;
-            let ink = if hex == "#000000" && !faded {
-                String::new()
-            } else {
-                format!(" fill=\"{hex}\"")
-            };
-            let alpha = if faded {
-                format!(" fill-opacity=\"{opacity:.4}\"")
-            } else {
-                String::new()
-            };
+            let mut attrs = String::new();
+            if hex != "#000000" || faded {
+                let _ = write!(&mut attrs, " fill=\"{hex}\"");
+            }
+            if faded {
+                let _ = write!(&mut attrs, " fill-opacity=\"{opacity:.4}\"");
+            }
             for glyph in run {
-                if glyphs.outline(known, glyph.code).is_none() {
-                    return Err(Error::NoOutline {
-                        font: *font,
-                        code: glyph.code,
-                    });
-                }
+                // `write_defs` already resolved and emitted every glyph on
+                // this page, so this only places the use.
+                //
                 // The order matters to `tools/svg-dvi.py`, which reads the
                 // position from the first three attributes.
                 // A shaper's offset is in font space: rightwards and
                 // upwards, against the page's rightwards and downwards.
-                let line = format!(
-                    "  <use x=\"{}\" y=\"{}\" xlink:href=\"#{}\"{ink}{alpha}/>\n",
-                    bp(at.saturating_add(glyph.x_offset)),
-                    bp(y.saturating_sub(glyph.y_offset)),
-                    glyph_id(*font, glyph.code),
-                );
-                put(out, &line)?;
+                put_fmt(
+                    out,
+                    format_args!(
+                        "  <use x=\"{}\" y=\"{}\" xlink:href=\"#g{}-{}\"{attrs}/>\n",
+                        bp(at.saturating_add(glyph.x_offset)),
+                        bp(y.saturating_sub(glyph.y_offset)),
+                        font.0,
+                        glyph.code,
+                    ),
+                )?;
                 at = at.saturating_add(glyph.advance);
             }
-            if !turned.is_empty() {
+            if turned {
                 put(out, "  </g>\n")?;
             }
             Ok(())
         }
-        Op::Rect { .. } | Op::Path { .. } => write_text_op(scene, op, None, out),
+        Op::Rect { .. } | Op::Path { .. } => write_text_op(scene, op, None, state, out),
         Op::Image { .. } => write_image(op, out),
         // Handled by `write_document`, which owns the group nesting.
         Op::Clip { .. }
@@ -805,17 +892,24 @@ fn write_outline_op(
 /// transformation, so a glyph in a rotated picture is drawn rotated, and
 /// its coordinates are the program's rather than the page's -- the matrix
 /// is what puts them on the page.
-fn turn(matrix: Option<[f64; 6]>) -> String {
+fn open_turn(out: &mut dyn Write, matrix: Option<&[f64; 6]>) -> Result<bool, Error> {
     match matrix {
-        None => String::new(),
-        Some([a, b, c, d, e, f]) => format!(
-            "  <g transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\">\n"
-        ),
+        None => Ok(false),
+        Some(matrix) => {
+            let [a, b, c, d, e, f] = *matrix;
+            put_fmt(
+                out,
+                format_args!(
+                    "  <g transform=\"matrix({a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6})\">\n"
+                ),
+            )?;
+            Ok(true)
+        }
     }
 }
 
 /// A `<path>` for a figure's `\draw` or `\fill`.
-fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
+fn write_path(op: &Op, state: &mut WriterState, out: &mut dyn Write) -> Result<(), Error> {
     let Op::Path {
         start,
         segments,
@@ -867,7 +961,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 ""
             };
             if let Some(tiling) = tiling {
-                let id = pattern_id();
+                let id = state.ids.pattern();
                 let pattern = tiling_element(&id, tiling);
                 put(out, &pattern)?;
                 return put(
@@ -878,7 +972,7 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 );
             }
             if let Some(shading) = shading {
-                let id = gradient_id();
+                let id = state.ids.gradient();
                 let paint = gradient(&id, shading);
                 put(out, &paint)?;
                 // A radial shading is painted over its outer circle and
@@ -888,25 +982,28 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
                 // clip is the circle, written as a path because a `<circle>`
                 // in a clip is not something every reader agrees on and the
                 // vector gate counts `<rect>` against a rule.
-                if let prelum_scene::Shading::Radial { to, to_radius, affine, .. } = shading {
+                if let prelum_scene::Shading::Radial { to, to_radius, affine, .. } = shading.as_ref() {
                     let (cy, r) = (bp(to.y), bp(*to_radius));
                     let (x0, x1) = (bp(to.x - *to_radius), bp(to.x + *to_radius));
                     // The circle is in shading space when the frame is an
                     // affine, so the clip takes the same frame the gradient
                     // does.
                     let (open, close) = match affine {
-                        Some(m) => (
-                            format!(
-                                "  <clipPath id=\"{id}-clip\"><g transform=\"matrix({} {} {} {} {} {})\">",
-                                number(m[0]),
-                                number(m[1]),
-                                number(m[2]),
-                                number(m[3]),
-                                number(m[4]),
-                                number(m[5])
-                            ),
-                            "</g></clipPath>\n",
-                        ),
+                        Some(m) => {
+                            let [a, b, c, d, e, f] = **m;
+                            (
+                                format!(
+                                    "  <clipPath id=\"{id}-clip\"><g transform=\"matrix({} {} {} {} {} {})\">",
+                                    number(a),
+                                    number(b),
+                                    number(c),
+                                    number(d),
+                                    number(e),
+                                    number(f)
+                                ),
+                                "</g></clipPath>\n",
+                            )
+                        }
                         None => (
                             format!("  <clipPath id=\"{id}-clip\">"),
                             "</clipPath>\n",
@@ -960,21 +1057,14 @@ fn write_path(op: &Op, out: &mut dyn Write) -> Result<(), Error> {
     put(out, &line)
 }
 
-/// A name no other gradient in this document has.
-fn gradient_id() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    format!("shade{}", NEXT.fetch_add(1, Ordering::Relaxed) + 1)
-}
-
 /// One path of a transparency mask; a mask reads luminance, so the paint's
 /// colour is written as its grey.
-fn mask_shape_path(shape: &prelum_scene::MaskShape) -> String {
+fn mask_shape_path(shape: &prelum_scene::MaskShape, state: &mut WriterState) -> String {
     let data = scene_path_data(&shape.start, &shape.segments);
     let mut out = String::new();
     let fill = match &shape.shading {
         Some(shading) => {
-            let id = gradient_id();
+            let id = state.ids.gradient();
             out.push_str(&gradient(&id, shading));
             format!("url(#{id})")
         }
@@ -1003,13 +1093,6 @@ fn mask_shape_path(shape: &prelum_scene::MaskShape) -> String {
         )),
     }
     out
-}
-
-/// A name no other pattern in this document has.
-fn pattern_id() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    format!("tile{}", NEXT.fetch_add(1, Ordering::Relaxed) + 1)
 }
 
 /// The `<pattern>` a tiled fill refers to.
@@ -1146,15 +1229,16 @@ fn gradient(id: &str, shading: &prelum_scene::Shading) -> String {
             // and SVG has one radius only: the gradient is then written in
             // the shading's own space and `gradientTransform` is what puts
             // it on the page, which is what the format does.
-            let placed = affine.map_or(String::new(), |m| {
+            let placed = affine.as_ref().map_or(String::new(), |m| {
+                let [a, b, c, d, e, f] = **m;
                 format!(
                     " gradientTransform=\"matrix({} {} {} {} {} {})\"",
-                    number(m[0]),
-                    number(m[1]),
-                    number(m[2]),
-                    number(m[3]),
-                    number(m[4]),
-                    number(m[5])
+                    number(a),
+                    number(b),
+                    number(c),
+                    number(d),
+                    number(e),
+                    number(f)
                 )
             });
             out.push_str(&format!(
@@ -1177,6 +1261,7 @@ fn gradient(id: &str, shading: &prelum_scene::Shading) -> String {
 /// A path as SVG data, with y negated: font units grow up, SVG grows down.
 /// One step of a path, in scaled points, with the y sense the caller
 /// means: font outlines grow up and the page grows down.
+#[derive(Clone, Copy)]
 enum Cmd {
     Move(i32, i32),
     Line(i32, i32),
@@ -1188,65 +1273,69 @@ enum Cmd {
 fn path_data(path: &Path) -> String {
     // Font outlines grow up and the page grows down, so the sign of y is
     // taken as the number is written.
-    let mut cmds = Vec::with_capacity(path.segments.len());
-    for segment in &path.segments {
-        cmds.push(match *segment {
+    spell(
+        path.segments.iter().map(|segment| match *segment {
             Segment::MoveTo(x, y) => Cmd::Move(x, y),
             Segment::LineTo(x, y) => Cmd::Line(x, y),
             Segment::CurveTo(a, b, c, d, e, f) => Cmd::Curve([a, b, c, d, e, f]),
             Segment::Close => Cmd::Close,
-        });
-    }
-    spell(&cmds, true)
+        }),
+        true,
+    )
 }
 
 /// A path from the scene, in page coordinates.
 fn scene_path_data(start: &prelum_scene::Point, segments: &[PathSegment]) -> String {
-    let mut cmds = Vec::with_capacity(segments.len() + 1);
-    cmds.push(Cmd::Move(start.x, start.y));
-    for segment in segments {
-        cmds.push(match *segment {
-            PathSegment::Move(to) => Cmd::Move(to.x, to.y),
-            PathSegment::Line(to) => Cmd::Line(to.x, to.y),
-            PathSegment::Cubic {
-                control1,
-                control2,
-                to,
-            } => Cmd::Curve([control1.x, control1.y, control2.x, control2.y, to.x, to.y]),
-            PathSegment::Close => Cmd::Close,
-        });
-    }
-    spell(&cmds, false)
+    let rest = segments.iter().map(|segment| match *segment {
+        PathSegment::Move(to) => Cmd::Move(to.x, to.y),
+        PathSegment::Line(to) => Cmd::Line(to.x, to.y),
+        PathSegment::Cubic {
+            control1,
+            control2,
+            to,
+        } => Cmd::Curve([control1.x, control1.y, control2.x, control2.y, to.x, to.y]),
+        PathSegment::Close => Cmd::Close,
+    });
+    spell(std::iter::once(Cmd::Move(start.x, start.y)).chain(rest), false)
 }
 
 /// The path data, in whichever spelling was asked for.
-fn spell(cmds: &[Cmd], flip: bool) -> String {
+fn spell<I: IntoIterator<Item = Cmd>>(cmds: I, flip: bool) -> String {
     #[cfg(feature = "dvisvgm-paths")]
     {
         let _ = flip;
-        return spell_dvisvgm(cmds, flip);
+        spell_dvisvgm(cmds, flip)
     }
     #[cfg(not(feature = "dvisvgm-paths"))]
     {
         let mut data = String::new();
         for cmd in cmds {
-            match *cmd {
+            match cmd {
                 Cmd::Move(x, y) => {
-                    data.push_str(&format!("M{} {}", bp(x), vertical(y, flip)));
+                    data.push('M');
+                    push_bp(&mut data, x);
+                    data.push(' ');
+                    push_vertical(&mut data, y, flip);
                 }
                 Cmd::Line(x, y) => {
-                    data.push_str(&format!("L{} {}", bp(x), vertical(y, flip)));
+                    data.push('L');
+                    push_bp(&mut data, x);
+                    data.push(' ');
+                    push_vertical(&mut data, y, flip);
                 }
                 Cmd::Curve([a, b, c, d, e, f]) => {
-                    data.push_str(&format!(
-                        "C{} {} {} {} {} {}",
-                        bp(a),
-                        vertical(b, flip),
-                        bp(c),
-                        vertical(d, flip),
-                        bp(e),
-                        vertical(f, flip),
-                    ));
+                    data.push('C');
+                    push_bp(&mut data, a);
+                    data.push(' ');
+                    push_vertical(&mut data, b, flip);
+                    data.push(' ');
+                    push_bp(&mut data, c);
+                    data.push(' ');
+                    push_vertical(&mut data, d, flip);
+                    data.push(' ');
+                    push_bp(&mut data, e);
+                    data.push(' ');
+                    push_vertical(&mut data, f, flip);
                 }
                 Cmd::Close => data.push('Z'),
             }
@@ -1257,11 +1346,11 @@ fn spell(cmds: &[Cmd], flip: bool) -> String {
 
 /// A y coordinate in the SVG's sense.
 #[cfg(not(feature = "dvisvgm-paths"))]
-fn vertical(y: i32, flip: bool) -> String {
+fn push_vertical(out: &mut String, y: i32, flip: bool) {
     if flip {
-        down(y)
+        push_bp(out, y.saturating_neg());
     } else {
-        bp(y)
+        push_bp(out, y);
     }
 }
 
@@ -1274,14 +1363,14 @@ fn vertical(y: i32, flip: bool) -> String {
 /// rasteriser flattening two spellings of one curve lands a hair apart, and
 /// that hair is what is left of the pixel gate.
 #[cfg(feature = "dvisvgm-paths")]
-fn spell_dvisvgm(cmds: &[Cmd], flip: bool) -> String {
+fn spell_dvisvgm<I: IntoIterator<Item = Cmd>>(cmds: I, flip: bool) -> String {
     let at = |s: i32| f64::from(s) * 7200.0 / 7227.0 / 65536.0;
     let point = |x: i32, y: i32| (at(x), if flip { -at(y) } else { at(y) });
     let mut data = String::new();
     let mut current = (0.0, 0.0);
     let mut control: Option<(f64, f64)> = None;
     for cmd in cmds {
-        match *cmd {
+        match cmd {
             Cmd::Close => {
                 data.push('Z');
                 current = (0.0, 0.0);
@@ -1332,25 +1421,66 @@ fn spell_dvisvgm(cmds: &[Cmd], flip: bool) -> String {
     data
 }
 
+/// A formatted number, kept on the stack.
+#[cfg(feature = "dvisvgm-paths")]
+struct NumberText {
+    bytes: [u8; 128],
+    len: usize,
+}
+
+#[cfg(feature = "dvisvgm-paths")]
+impl NumberText {
+    fn new() -> Self {
+        NumberText {
+            bytes: [0; 128],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("a formatted number is UTF-8")
+    }
+}
+
+#[cfg(feature = "dvisvgm-paths")]
+impl fmt::Write for NumberText {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let Some(end) = self.len.checked_add(bytes.len()) else {
+            return Err(fmt::Error);
+        };
+        if end > self.bytes.len() {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
 /// A number the way dvisvgm writes one: six decimals at most, no trailing
 /// zeros and no leading zero, so `0.5` is `.5` and `-0.5` is `-.5`.
 #[cfg(feature = "dvisvgm-paths")]
 fn push_number(data: &mut String, value: f64) {
     let rounded = (value * 1e6).round() / 1e6;
-    let text = format!("{rounded}");
-    let text = match text.strip_prefix("0.") {
-        Some(rest) => format!(".{rest}"),
-        None => match text.strip_prefix("-0.") {
-            Some(rest) => format!("-.{rest}"),
-            None => text,
-        },
+    let mut buffer = NumberText::new();
+    write!(&mut buffer, "{rounded}").expect("a number fits in the buffer");
+    let original = buffer.as_str();
+    let (prefix, body) = if let Some(rest) = original.strip_prefix("0.") {
+        (".", rest)
+    } else if let Some(rest) = original.strip_prefix("-0.") {
+        ("-.", rest)
+    } else {
+        ("", original)
     };
+    let negative = prefix == "-." || (prefix.is_empty() && original.starts_with('-'));
     // A minus sign separates two numbers by itself; anything else needs a
     // space.
-    if !data.ends_with(|c: char| c.is_ascii_alphabetic()) && !text.starts_with('-') {
+    if !data.ends_with(|c: char| c.is_ascii_alphabetic()) && !negative {
         data.push(' ');
     }
-    data.push_str(&text);
+    data.push_str(prefix);
+    data.push_str(body);
 }
 
 #[cfg(feature = "dvisvgm-paths")]
@@ -1370,13 +1500,14 @@ fn push_point(data: &mut String, x: f64, y: f64) {
 /// length, so it never takes a unit.  Trailing zeros are trimmed because
 /// these are read by people as often as by renderers.
 fn number(v: f64) -> String {
-    let text = format!("{v:.6}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text.is_empty() || text == "-0" {
-        "0".to_string()
-    } else {
-        text.to_string()
+    let mut text = format!("{v:.6}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    let len = trimmed.len();
+    if len == 0 || trimmed == "-0" {
+        return "0".to_string();
     }
+    text.truncate(len);
+    text
 }
 
 /// The `stroke-linejoin` a join code asks for: mitre is SVG's default and
@@ -1389,7 +1520,7 @@ fn join_attribute(join: u8) -> &'static str {
     }
 }
 
-fn bp(s: i32) -> String {
+fn push_bp(out: &mut String, s: i32) {
     // 1 bp = 65536 * 7227 / 7200 sp.  `docs/07-spec.md` 8.6 asks for six
     // decimals, which is what dvisvgm prints and ten times finer than
     // `print_scaled`'s five: at 300 dpi one pixel is four hundredths of a
@@ -1401,17 +1532,13 @@ fn bp(s: i32) -> String {
     let whole = scaled / 1_000_000;
     let fraction = scaled % 1_000_000;
     let sign = if s < 0 { "-" } else { "" };
-    format!("{sign}{whole}.{fraction:06}")
+    let _ = write!(out, "{sign}{whole}.{fraction:06}");
 }
 
-/// A vertical coordinate in the SVG system.
-#[cfg(not(feature = "dvisvgm-paths"))]
-fn down(y: i32) -> String {
-    bp(y.saturating_neg())
-}
-
-fn glyph_id(font: FontId, code: u32) -> String {
-    format!("g{}-{code}", font.0)
+fn bp(s: i32) -> String {
+    let mut out = String::with_capacity(16);
+    push_bp(&mut out, s);
+    out
 }
 
 /// The character a code stands for, read as ASCII.
@@ -1430,10 +1557,10 @@ pub fn char_for(code: u32) -> Option<char> {
     }
 }
 
-/// Base 64, for a data URI.
-fn base64(data: &[u8]) -> String {
+/// Append base 64, for a data URI.
+fn push_base64(out: &mut String, data: &[u8]) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    out.reserve(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let second = chunk.get(1).copied().unwrap_or(0);
         let third = chunk.get(2).copied().unwrap_or(0);
@@ -1451,12 +1578,16 @@ fn base64(data: &[u8]) -> String {
             '='
         });
     }
-    out
 }
 
 /// Write a string, mapping a sink failure.
 fn put(out: &mut dyn Write, s: &str) -> Result<(), Error> {
     out.write_str(s).map_err(|_| Error::Format)
+}
+
+/// Format straight into the sink, mapping a failure.
+fn put_fmt(out: &mut dyn Write, args: fmt::Arguments<'_>) -> Result<(), Error> {
+    out.write_fmt(args).map_err(|_| Error::Format)
 }
 
 /// Append a character, escaped for XML text content.
@@ -1469,9 +1600,8 @@ fn push_escaped(out: &mut String, ch: char) {
     }
 }
 
-/// Escape a string for an XML attribute.
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Append a string, escaped for an XML attribute.
+fn push_escaped_attribute(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -1481,5 +1611,41 @@ fn escape(s: &str) -> String {
             other => out.push(other),
         }
     }
+}
+
+/// Escape a string for an XML attribute.
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_escaped_attribute(&mut out, s);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_face_key_is_sorted_and_reused() {
+        let mut scene = Scene::default();
+        let id = scene.add_font(Font {
+            name: b"test".to_vec().into_boxed_slice(),
+            size: 0,
+            shift: 0,
+        });
+        let fonts = Library::new();
+        let mut state = WriterState::new(&scene);
+        let cached = "    <style>cached</style>\n";
+        state.faces.insert((id, vec![65, 66]), cached.to_string());
+
+        let mut out = String::new();
+        write_face(&scene, &[66, 65, 66], id, &fonts, &mut state, &mut out)
+            .expect("the cached face writes");
+        assert_eq!(out, cached);
+
+        let mut miss = String::new();
+        write_face(&scene, &[65], id, &fonts, &mut state, &mut miss)
+            .expect("a missing program writes nothing");
+        assert!(miss.is_empty());
+        assert_eq!(state.faces.len(), 1, "the different set is not cached");
+    }
 }
