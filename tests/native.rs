@@ -16,11 +16,17 @@ use prelum_svg::Glyphs;
 use prelum_type1::Path;
 
 const FONT: &str = "lmmono12-regular.otf";
+/// XeTeX keeps the whole packed `[file]` name; the file is resolved from the
+/// part inside the brackets (xetex.web:16805).
+const FONT_NAME: &str = "[lmmono12-regular.otf]";
 const GID_A: u16 = 27;
-/// 515 font units at 1000 per em, 10pt.
-const ADVANCE_A: i32 = 337_510;
-/// 625 font units at 1000 per em, 10pt.
-const HEIGHT_A: i32 = 409_600;
+/// The font's GPOS `size` feature is 120 decipoints, so XeTeX sets it at
+/// 12.045pt (12 × 72.27/72) when the document gives no `at`.
+const DESIGN_SIZE: i32 = 789_381;
+/// 515 font units at 1000 per em, 12.045pt.
+const ADVANCE_A: i32 = 406_531;
+/// 625 font units at 1000 per em, 12.045pt.
+const HEIGHT_A: i32 = 493_363;
 
 fn refs(name: &str) -> Option<Vec<u8>> {
     let path = FsPath::new(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -117,8 +123,12 @@ fn xetex_sets_a_glyph_id_from_the_font() {
     };
     assert!(it.diagnostics().is_empty(), "{:?}", it.diagnostics());
     let font = it.expander().eqtb().font(1);
-    assert_eq!(&*font.name, FONT.as_bytes(), "the inner name is the font's");
-    assert_eq!(font.size, 10 * 65_536);
+    assert_eq!(
+        &*font.name,
+        FONT_NAME.as_bytes(),
+        "the packed name keeps the brackets"
+    );
+    assert_eq!(font.size, DESIGN_SIZE);
     match glyph(&it) {
         Node::Word(w) => {
             assert_eq!(w.chars, vec![u32::from('A')]);
@@ -173,7 +183,7 @@ fn the_scene_carries_the_glyph_id_and_the_svg_draws_it() {
     struct One(prelum_font_otf::Font);
     impl Glyphs for One {
         fn outline(&self, font: &Font, code: u32) -> Option<Path> {
-            if font.name.as_ref() != FONT.as_bytes() {
+            if font.name.as_ref() != FONT_NAME.as_bytes() {
                 return None;
             }
             self.0
